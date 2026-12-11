@@ -15,7 +15,7 @@ from http.server import ThreadingHTTPServer
 
 _tmp = tempfile.mkdtemp()
 os.environ.update(JOBSEARCH_DATA=_tmp, ALLOWED_LOGIN_EMAIL="admin@x.com", SESSION_SECRET="sess-secret",
-                  GENERATE_LINK_SECRET="link-secret")
+                  GENERATE_LINK_SECRET="link-secret", GOOGLE_OAUTH_CLIENT_ID="test-client")
 
 import auth  # noqa: E402
 import db  # noqa: E402
@@ -106,6 +106,27 @@ class ServerTest(unittest.TestCase):
         for bad in (f"other@x.com|{exp}|{sig}", f"{email}|{exp}|{'0' * 64}", f"{email}|1|{sig}"):
             code, _ = self.call("/api/session", headers={"Cookie": "session=" + bad})
             self.assertEqual(code, 302, bad)
+
+    # ── local mode: no Google client configured ─────────────────────────
+    def test_local_mode_needs_no_login_and_acts_as_the_admin(self):
+        self.addCleanup(setattr, auth, "LOCAL_MODE", False)
+        auth.LOCAL_MODE = True
+        code, body = self.call("/api/session", headers={})
+        self.assertEqual((code, body["email"], body["role"]), (200, "admin@x.com", "admin"))
+        jid = self.job()
+        code, body = self.call("/api/jobs/regenerate", {"job_id": jid}, headers={})
+        self.assertEqual(code, 200, body)
+        code, _ = self.call("/auth/google/login", headers={})
+        self.assertEqual(code, 302)
+
+    def test_local_mode_refuses_to_listen_beyond_this_machine(self):
+        self.addCleanup(setattr, auth, "LOCAL_MODE", False)
+        auth.LOCAL_MODE = True
+        auth.check_config("127.0.0.1")
+        with self.assertRaises(SystemExit):
+            auth.check_config("0.0.0.0")
+        auth.LOCAL_MODE = False
+        auth.check_config("0.0.0.0")
 
     def test_guest_can_browse_postings_but_cannot_act_or_read_private_data(self):
         self.job()

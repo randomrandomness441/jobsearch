@@ -139,6 +139,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- who is asking
     def _email(self):
+        if auth.LOCAL_MODE:
+            return db.ADMIN_EMAIL
         return auth.valid_session_email(self.headers.get("Cookie", ""))
 
     def _user(self):
@@ -180,6 +182,8 @@ class Handler(BaseHTTPRequestHandler):
         p, qs = u.path, parse_qs(u.query)
 
         if p == "/auth/google/login":
+            if auth.LOCAL_MODE:
+                return self._redirect("/jobs/")
             state = secrets.token_urlsafe(24)       # single use: cookie and URL must match on the way back
             return self._redirect(auth.google_auth_redirect_url(state),
                                   f"oauth_state={state}; Max-Age=600; Path=/; HttpOnly; SameSite=Lax")
@@ -444,12 +448,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    auth.check_config()
+    auth.check_config(HOST)
     db.connect().close()          # creates the schema on first run
     worker.start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
-    print(f"jobsearch  ->  http://{HOST}:{PORT}")
+    print(f"jobsearch  ->  http://{HOST}:{PORT}" + ("  (local mode: no login)" if auth.LOCAL_MODE else ""))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

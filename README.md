@@ -1,5 +1,7 @@
 # Lupin
 
+![Lupin demo: postings, scoring, tailored resume, applications, gaps](docs/lupin-demo.gif)
+
 A personal job-application pipeline. It pulls postings from Greenhouse, Lever and
 Ashby boards, keeps only the ones worth applying to, and for each one generates a
 tailored resume and cover letter (PDF + DOCX) from a master document that only you
@@ -39,7 +41,8 @@ fetch (every 15 min) ──► jobs table ──► analysis row per (user, job)
   to them.
 - **Files** live at `data/files/<user>/<company>/<posting_id>/`. Download links can
   be signed and expire after 7 days.
-- **Login** is Google OAuth with a signed session cookie. Logged-in users who are not
+- **Login** is none in local mode (only an API key set, loopback only); otherwise
+  Google OAuth with a signed session cookie. Logged-in users who are not
   on the allow-list are guests and can only browse shared postings.
 
 ## Layout
@@ -57,15 +60,28 @@ fetch (every 15 min) ──► jobs table ──► analysis row per (user, job)
 
 ## Running
 
-Requirements: Python 3.10+, LibreOffice (`soffice`) for PDFs, `pip install -r requirements.txt`.
+Requirements: Python 3.10+, LibreOffice (`soffice`) for PDFs.
 
 ```
-export SESSION_SECRET=...            # signs session cookies (or GENERATE_LINK_SECRET)
-export ZAI_API_KEY=...               # LLM
+git clone https://github.com/randomrandomness441/jobsearch.git && cd jobsearch
+pip install -r requirements.txt
+export ZAI_API_KEY=...               # or ANTHROPIC_API_KEY=... -- the only thing you must set
+python3 server.py                    # open http://localhost:8777
+```
+
+That runs in **local mode**: one user, no login, reachable only from your own
+machine. Open the Profile tab, fill in your master document, then add a job or
+press "Fetch new".
+
+Optional extras:
+
+```
+export TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=...   # notify when a resume is ready
+# Multi-user / hosted: Google login. Setting the client id turns local mode off.
 export GOOGLE_OAUTH_CLIENT_ID=... GOOGLE_OAUTH_CLIENT_SECRET=...
-export ALLOWED_LOGIN_EMAIL=you@example.com     # the admin
-export TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=...   # optional
-python3 server.py                    # http://localhost:8777
+export ALLOWED_LOGIN_EMAIL=you@example.com            # the admin
+export SESSION_SECRET=...                             # signs session cookies
+export HOST=0.0.0.0                                   # refused without Google login
 ```
 
 Data goes to `data/` (override with `JOBSEARCH_DATA`). Nothing in it is committed.

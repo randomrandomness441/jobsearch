@@ -8,7 +8,8 @@ import hmac
 import os
 import time
 
-SECRET = os.environ.get("GENERATE_LINK_SECRET", "") or os.environ.get("ZAI_API_KEY", "")
+SECRET = (os.environ.get("GENERATE_LINK_SECRET", "") or os.environ.get("ZAI_API_KEY", "")
+          or os.environ.get("ANTHROPIC_API_KEY", ""))
 DAYS = 7
 
 
