@@ -270,6 +270,18 @@ class ServerTest(unittest.TestCase):
         _, d = self.call(f"/api/jobs/detail?id={bad}")
         self.assertEqual(d["analysis"]["status"], "failed")
 
+    def test_the_same_opening_is_listed_once_and_tagged(self):
+        board = self.job("1")
+        db.jobs_add("linkedin", "99", "acme", "Senior Software Engineer", "u", "d", "Bengaluru, Karnataka, India")
+        other = self.job("2", title="Backend Engineer")
+        text = "Python role. " * 30
+        twice = [db.jobs_add("greenhouse", e, "Beta", "Backend Engineer", "u", text, "Bengaluru")[0] for e in ("3", "4")]
+        _, body = self.call("/api/jobs/list")
+        self.assertEqual({j["id"] for j in body["jobs"]}, {board, other, twice[0]})
+        self.assertEqual(body["jobs"][0]["tags"], [])
+        _, body = self.call("/api/jobs/list?source=linkedin")
+        self.assertEqual(body["jobs"], [])
+
     def test_list_can_be_filtered_by_status(self):
         done, pend, none = self.job("1"), self.job("2"), self.job("3")
         self.make_done(done)

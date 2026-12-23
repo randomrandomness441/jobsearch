@@ -181,5 +181,33 @@ class WorkerTest(unittest.TestCase):
             notify_telegram.send_generation_complete, notify_telegram.send_generation_failed = real_done, real_fail
 
 
+class FetchLoopTest(unittest.TestCase):
+    def run_loop(self, autofetch):
+        import threading
+        calls = []
+        real = (worker.run_fetch, os.environ.get("JOBSEARCH_AUTOFETCH"))
+        me = []                                  # an earlier test's loop thread is still alive; count only ours
+        worker.run_fetch = lambda: calls.append(1) if threading.current_thread() in me else None
+        os.environ["JOBSEARCH_AUTOFETCH"] = autofetch
+        worker._fetch_wanted.clear()
+        t = threading.Thread(target=worker._fetch_loop, daemon=True)
+        me.append(t)
+        t.start()
+        time.sleep(0.2)
+        before = len(calls)
+        worker.fetch_now()
+        time.sleep(0.3)
+        worker.run_fetch = real[0]
+        if real[1] is None:
+            os.environ.pop("JOBSEARCH_AUTOFETCH")
+        return before, len(calls)
+
+    def test_with_autofetch_off_nothing_runs_until_fetch_is_asked_for(self):
+        self.assertEqual(self.run_loop("0"), (0, 1))
+
+    def test_with_autofetch_on_it_runs_at_once_and_again_when_asked(self):
+        self.assertEqual(self.run_loop("1"), (1, 2))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

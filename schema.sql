@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS telegram_config (
 -- Shared by every user: one row per posting.
 CREATE TABLE IF NOT EXISTS jobs (
     id              INTEGER PRIMARY KEY,
-    source          TEXT NOT NULL CHECK (source IN ('greenhouse', 'lever', 'ashby', 'manual')),
+    source          TEXT NOT NULL CHECK (source IN ('greenhouse', 'lever', 'ashby', 'linkedin', 'manual')),
     external_id     TEXT NOT NULL,              -- the ATS's own listing id; a content hash for manual jobs
     company         TEXT NOT NULL,
     title           TEXT NOT NULL,
@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     UNIQUE (company, external_id)
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_first_seen ON jobs(first_seen_ts);
+CREATE INDEX IF NOT EXISTS idx_jobs_company_lower ON jobs(LOWER(company));
 
 -- One user's work item for one posting. Doubles as the queue's source of truth.
 CREATE TABLE IF NOT EXISTS analysis (
@@ -180,4 +181,33 @@ CREATE TABLE IF NOT EXISTS gap_cluster_job (
     cluster_id INTEGER NOT NULL REFERENCES gap_cluster(id) ON DELETE CASCADE,
     job_id     INTEGER NOT NULL REFERENCES jobs(id)        ON DELETE CASCADE,
     PRIMARY KEY (cluster_id, job_id)
+);
+
+-- People who mention hiring at a company (found on LinkedIn). Shared, like jobs.
+CREATE TABLE IF NOT EXISTS contact (
+    id          INTEGER PRIMARY KEY,
+    company     TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    headline    TEXT NOT NULL DEFAULT '',
+    profile_url TEXT NOT NULL,
+    post_url    TEXT NOT NULL DEFAULT '',
+    post_text   TEXT NOT NULL DEFAULT '',     -- the public post that mentioned hiring ('' if found by title only)
+    found_ts    REAL NOT NULL,
+    UNIQUE (company, profile_url)
+);
+
+-- One user's outreach to one contact about one job. The drafts are text for the user to
+-- review and edit; nothing is sent by the app. 'opened' = the LinkedIn compose box was
+-- opened with the draft typed in; the user presses Send and then marks it 'sent'.
+CREATE TABLE IF NOT EXISTS outreach (
+    id         INTEGER PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id)   ON DELETE CASCADE,
+    job_id     INTEGER NOT NULL REFERENCES jobs(id)    ON DELETE CASCADE,
+    contact_id INTEGER NOT NULL REFERENCES contact(id) ON DELETE CASCADE,
+    note       TEXT NOT NULL,                  -- short text for a connection request (<= 200 chars)
+    message    TEXT NOT NULL,                  -- longer text for a direct message
+    status     TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'opened', 'sent', 'skipped')),
+    opened_ts  REAL,
+    created_ts REAL NOT NULL,
+    UNIQUE (user_id, job_id, contact_id)
 );

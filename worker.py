@@ -46,6 +46,12 @@ fetch_state = {"running": False, "started_ts": None, "finished_ts": None, "ok": 
                "skipped_age": 0, "rows_created": 0, "error": ""}
 
 
+def autogen_on():
+    """Automatic generation is paused while a file called no_autogen sits next
+    to the database. Jobs you add or Generate by hand still run."""
+    return not os.path.exists(os.path.join(os.path.dirname(db.DB_PATH), "no_autogen"))
+
+
 def enqueue(user_id, job_id, manual):
     """Claim the row and queue it. Returns False if someone already holds it
     (queued, running, or already finished) -- nothing is queued twice."""
@@ -82,7 +88,8 @@ def run_once(wait=IDLE_SECONDS):
     global _current
     if _queue.empty():
         for row in db.analysis_pending(BATCH):
-            enqueue(row["user_id"], row["job_id"], bool(row["manual"]))
+            if row["manual"] or autogen_on():
+                enqueue(row["user_id"], row["job_id"], bool(row["manual"]))
     try:
         _, _, user_id, job_id = _queue.get(timeout=wait)
     except queue.Empty:
@@ -148,10 +155,13 @@ def fetch_now():
 
 
 def _fetch_loop():
+    scheduled = os.environ.get("JOBSEARCH_AUTOFETCH", "1") != "0"     # =0: fetch only when asked
+    if not scheduled:
+        _fetch_wanted.wait()
     while True:
-        run_fetch()
-        _fetch_wanted.wait(FETCH_EVERY_SECONDS)
         _fetch_wanted.clear()
+        run_fetch()
+        _fetch_wanted.wait(FETCH_EVERY_SECONDS if scheduled else None)
 
 
 def start():

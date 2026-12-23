@@ -116,6 +116,31 @@ document.getElementById('btn-group-by-company').onclick = () => {
   if (showingCompanyCards) loadCompanies(); else loadJobs();
 };
 
+// ── selection: pick up to 10 postings, then Apply or Find people ─────────
+const MAX_SELECT = 10;
+const selected = new Set();
+function renderSelectBar() {
+  document.getElementById('select-bar').hidden = selected.size === 0;
+  document.getElementById('sel-count').textContent = `${selected.size} selected (max ${MAX_SELECT})`;
+}
+document.getElementById('btn-sel-clear').onclick = () => { selected.clear(); renderSelectBar(); loadJobs(); };
+document.getElementById('btn-apply-selected').onclick = async () => {
+  const submit = document.getElementById('sel-submit').checked;
+  if (submit && !confirm(`Fill AND submit ${selected.size} application(s) without you reviewing them first?`)) return;
+  try {
+    await post('/api/apply/run', {job_ids: [...selected], submit});
+    selected.clear(); renderSelectBar(); loadJobs(); pollTask();
+  } catch (e) { alert(e.message); }
+};
+document.getElementById('btn-find-people').onclick = async () => {
+  try {
+    await post('/api/outreach/find', {job_ids: [...selected]});
+    outreachJobIds = [...selected];
+    selected.clear(); renderSelectBar(); loadJobs(); pollTask();
+    showView('outreach');
+  } catch (e) { alert(e.message); }
+};
+
 // ── postings: flat list, the default view ────────────────────────────
 async function loadJobs() {
   const params = commonFilterParams();
@@ -135,16 +160,25 @@ async function loadJobs() {
     const tierNote = ['staff', 'senior_staff', 'manager'].includes(j.seniority_tier)
       ? `<span class="badge badge-tier">${j.seniority_tier.replace('_', ' ')}</span>` : '';
     row.innerHTML = `
+      <input type="checkbox" class="job-pick" title="Select for Apply / Find people" ${selected.has(j.id) ? 'checked' : ''}>
       <div class="job-score ${scoreClass(j.score)}" title="${j.score != null ? esc(j.reason || '') : 'Not scored yet'}">${score}</div>
       <div class="job-main">
         <div class="job-title">${esc(j.title)}</div>
-        <div class="job-company">${esc(j.company)} · ${esc(j.source)} · ${fmtDate(j.first_seen_ts)}</div>
+        <div class="job-company">${esc(j.company)} · ${esc(j.source)} · ${fmtDate(j.first_seen_ts)}
+          ${j.tags.map(t => `<span class="badge badge-none">${esc(t)}</span>`).join(' ')}</div>
       </div>
       <div class="job-badges">
         ${tierNote}
         ${statusChip(j)}
       </div>`;
     row.onclick = () => openJob(j.id);
+    const pick = row.querySelector('.job-pick');
+    pick.onclick = e => e.stopPropagation();
+    pick.onchange = () => {
+      if (pick.checked && selected.size >= MAX_SELECT) { pick.checked = false; flashCount(`At most ${MAX_SELECT} at a time`); return; }
+      pick.checked ? selected.add(j.id) : selected.delete(j.id);
+      renderSelectBar();
+    };
     list.appendChild(row);
   }
   if (!data.jobs.length) list.innerHTML = '<p class="dim">No postings match these filters.</p>';
@@ -452,6 +486,10 @@ function showView(name) {
   document.getElementById('view-applications').hidden = name !== 'applications';
   document.getElementById('view-profile').hidden = name !== 'profile';
   document.getElementById('view-gaps').hidden = name !== 'gaps';
+  document.getElementById('view-outreach').hidden = name !== 'outreach';
+  document.getElementById('view-linkedin').hidden = name !== 'linkedin';
+  document.getElementById('tab-outreach').classList.toggle('active', name === 'outreach');
+  document.getElementById('tab-linkedin').classList.toggle('active', name === 'linkedin');
   document.getElementById('view-admin').hidden = name !== 'admin';
   document.getElementById('tab-postings').classList.toggle('active', name === 'postings');
   document.getElementById('tab-applications').classList.toggle('active', name === 'applications');
@@ -460,6 +498,8 @@ function showView(name) {
   document.getElementById('tab-admin').classList.toggle('active', name === 'admin');
   if (name === 'applications') loadApplications();
   if (name === 'gaps') loadGaps();
+  if (name === 'outreach') loadOutreach();
+  if (name === 'linkedin') pollTask();
   if (name === 'admin') loadAdminUsers();
   if (name === 'profile') {
     loadTelegramConfig();
@@ -471,6 +511,8 @@ document.getElementById('tab-applications').onclick = () => showView('applicatio
 document.getElementById('tab-profile').onclick = () => showView('profile');
 document.getElementById('tab-admin').onclick = () => showView('admin');
 document.getElementById('tab-gaps').onclick = () => showView('gaps');
+document.getElementById('tab-outreach').onclick = () => showView('outreach');
+document.getElementById('tab-linkedin').onclick = () => showView('linkedin');
 document.getElementById('btn-manual').onclick = openManual;
 document.getElementById('m-cancel').onclick = closeManual;
 document.getElementById('m-submit').onclick = submitManual;
@@ -942,5 +984,93 @@ document.getElementById('admin-add-btn').onclick = async () => {
   }
 };
 
+// ── browser tasks (apply / LinkedIn / outreach): one at a time, polled ─────
+const TASK_NAMES = {apply: 'Applying', 'linkedin-jobs': 'Scanning LinkedIn', people: 'Finding people',
+                    outreach: 'Opening profile', login: 'Waiting for LinkedIn login'};
+let taskTimer = null, wasRunning = false;
+async function pollTask() {
+  clearTimeout(taskTimer);
+  let st;
+  try { st = await api('/api/tasks/status'); } catch (e) { return; }
+  const chip = document.getElementById('task-tracker');
+  chip.hidden = !st.running;
+  chip.textContent = (TASK_NAMES[st.kind] || 'Working') + '…';
+  document.getElementById('li-log').textContent = st.tail.length ? st.tail.join('\n') : 'nothing run yet';
+  document.getElementById('li-status').textContent = st.linkedin_logged_in
+    ? 'Logged in. The browser profile keeps the session.' : 'Not logged in yet: click the button below.';
+  document.getElementById('ou-today').textContent = st.opened_today;
+  document.getElementById('ou-limit').textContent = st.daily_limit;
+  if (wasRunning && !st.running) {                      // a task just finished: refresh what it changed
+    loadJobs();
+    if (!document.getElementById('view-outreach').hidden) loadOutreach();
+  }
+  wasRunning = st.running;
+  taskTimer = setTimeout(pollTask, st.running ? 3000 : 15000);
+}
+async function runTask(path, body) {
+  try { await post(path, body || {}); pollTask(); showView('linkedin'); } catch (e) { alert(e.message); }
+}
+document.getElementById('li-login').onclick = () => runTask('/api/linkedin/login');
+document.getElementById('li-scan').onclick = () => runTask('/api/linkedin/scan-jobs', {
+  keywords: document.getElementById('li-keywords').value, location: document.getElementById('li-location').value,
+  remote: document.getElementById('li-remote').checked,
+  recommended: document.getElementById('li-source').value === 'recommended', limit: +document.getElementById('li-limit').value || 100,
+  hours: +document.getElementById('li-hours').value || 24});
+
+// ── outreach: company + position | people | draft ──────────────────────
+let outreachJobIds = [];
+async function loadOutreach() {
+  const {rows} = await api('/api/outreach/list' + (outreachJobIds.length ? '?job_ids=' + outreachJobIds.join(',') : ''));
+  const el = document.getElementById('outreach-list');
+  if (!rows.length) {
+    el.innerHTML = '<p class="dim">No people yet. On Postings, tick up to 10 jobs and press <b>Find people to reach out to</b>.</p>';
+    return;
+  }
+  const byJob = new Map();
+  for (const r of rows) { if (!byJob.has(r.job_id)) byJob.set(r.job_id, []); byJob.get(r.job_id).push(r); }
+  el.innerHTML = '';
+  for (const [jobId, list] of byJob) {
+    const g = document.createElement('div');
+    g.className = 'ou-grid';
+    g.innerHTML = `<div class="ou-head">Company &amp; position</div><div class="ou-head">People</div><div class="ou-head">Draft message</div>` +
+      list.map((r, i) => `
+        <div class="ou-job">${i === 0 ? `<b>${esc(r.company)}</b><div>${esc(r.title)}</div>
+          <div class="dim ou-count">${list.length} ${list.length === 1 ? 'person' : 'people'}</div>` : ''}</div>
+        <div class="ou-person">
+          <a href="${esc(r.profile_url)}" target="_blank" rel="noopener"><b>${esc(r.name)}</b></a>
+          <div class="dim">${esc(r.headline)}</div>
+          ${r.post_text ? `<div class="ou-post">“${esc(r.post_text.slice(0, 220))}”${r.post_url ? ` <a href="${esc(r.post_url)}" target="_blank" rel="noopener">post</a>` : ''}</div>`
+                        : '<div class="dim ou-post">Found by job title, no hiring post</div>'}
+        </div>
+        <div class="ou-draft" data-id="${r.id}">
+          <textarea class="ou-note" rows="4" title="Connection note (max 200 characters)">${esc(r.note)}</textarea>
+          <div class="ou-count dim"><span class="n">${r.note.length}</span>/200 · used for a connection request</div>
+          <details><summary class="dim">Longer message (for people you are already connected to)</summary>
+            <textarea class="ou-msg" rows="7">${esc(r.message)}</textarea></details>
+          <div class="row">
+            <button class="small primary ou-go" ${r.status === 'sent' || r.status === 'skipped' ? 'disabled' : ''}>Initiate</button>
+            <button class="small ou-save">Save edits</button>
+            <button class="small ou-sent">Mark sent</button>
+            <button class="small ou-skip">Skip</button>
+            <span class="badge badge-${r.status === 'sent' ? 'done' : r.status === 'opened' ? 'in_process' : 'none'}">${esc(r.status)}</span>
+          </div>
+        </div>`).join('');
+    el.appendChild(g);
+  }
+  el.querySelectorAll('.ou-draft').forEach(d => {
+    const id = +d.dataset.id, note = d.querySelector('.ou-note'), msg = d.querySelector('.ou-msg');
+    const count = d.querySelector('.ou-count');
+    note.oninput = () => { d.querySelector('.n').textContent = note.value.length; count.classList.toggle('over', note.value.length > 200); };
+    const save = () => post('/api/outreach/edit', {id, note: note.value, message: msg.value});
+    d.querySelector('.ou-save').onclick = async () => { try { await save(); loadOutreach(); } catch (e) { alert(e.message); } };
+    d.querySelector('.ou-go').onclick = async () => {
+      try { await save(); await post('/api/outreach/initiate', {id}); pollTask(); } catch (e) { alert(e.message); }
+    };
+    d.querySelector('.ou-sent').onclick = async () => { await post('/api/outreach/status', {id, status: 'sent'}); loadOutreach(); };
+    d.querySelector('.ou-skip').onclick = async () => { await post('/api/outreach/status', {id, status: 'skipped'}); loadOutreach(); };
+  });
+}
+
 loadSession();
 loadJobs();
+pollTask();

@@ -50,17 +50,34 @@ def title_seniority_tier(title):
     return "mid"
 
 
-# Where we look: Bengaluru / Bangalore, or anything marked Remote. \b word
-# boundaries, so "Remotely" or a place that merely contains one of these words
-# doesn't match. A posting with no location at all is judged on the first 500
-# characters of its description instead.
-_LOCATION_WORDS = ("remote", "bengaluru", "bangalore")
-_LOCATION_RE = re.compile(r"\b(" + "|".join(_LOCATION_WORDS) + r")\b", re.I)
+# Where we look: Bengaluru / Bangalore, or a Remote role that India-based people
+# can take (remote in India, or remote with no country at all = global).
+# "Remote, Poland" / "Remote - United States" are remote for someone else and
+# are rejected. A location can list several places ("A; B", "A / B", "A or B");
+# one acceptable place is enough. \b word boundaries, so "Remotely" or
+# "Indiana" don't match. A posting with no location at all is judged on the
+# first 500 characters of its description, for Bengaluru / Bangalore only.
+_CITY_RE = re.compile(r"\b(?:bengaluru|bangalore)\b", re.I)
+_REMOTE_RE = re.compile(r"\b(?:remote|anywhere|worldwide|global)\b", re.I)
+_PLACE_SPLIT_RE = re.compile(r"[;|/]|\bor\b", re.I)
+# Words that may sit beside "remote" without naming a country.
+_REMOTE_FILLER = {"remote", "hybrid", "anywhere", "worldwide", "global", "globally", "fully", "first", "flexible",
+                  "work", "from", "home", "wfh", "virtual", "in", "india"}
+
+
+def _acceptable_place(place):
+    if _CITY_RE.search(place):
+        return True
+    if not _REMOTE_RE.search(place):
+        return False
+    return all(word in _REMOTE_FILLER for word in re.findall(r"[a-z]+", place.lower()))
 
 
 def is_target_location(location, description_raw=""):
-    text = (location or "").strip() or (description_raw or "")[:500]
-    return bool(_LOCATION_RE.search(text))
+    location = (location or "").strip()
+    if not location:
+        return bool(_CITY_RE.search((description_raw or "")[:500]))
+    return any(_acceptable_place(p) for p in _PLACE_SPLIT_RE.split(location))
 
 
 def is_wanted(title, location, description_raw=""):

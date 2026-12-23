@@ -21,6 +21,7 @@ import sqlite3
 import time
 
 import ats
+import companies
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("JOBSEARCH_DATA") or os.path.join(ROOT, "data")
@@ -38,11 +39,30 @@ _ready = False
 def _init(con):
     global _ready
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    _allow_linkedin_source(con)
     with open(SCHEMA_PATH) as f:
         con.executescript(f.read())
     con.execute("INSERT OR IGNORE INTO users (email, role, added_ts) VALUES (?, 'admin', ?)",
                 (ADMIN_EMAIL, time.time()))
     _ready = True
+
+
+def _allow_linkedin_source(con):
+    """A database made before LinkedIn support has a CHECK on jobs.source that rejects
+    'linkedin', and SQLite cannot alter a CHECK. Relaxing one is the documented case where
+    editing the stored table definition is safe: no row changes, only a wider list."""
+    row = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone()
+    if row is None or "'linkedin'" in row["sql"]:
+        return
+    old = "'ashby', 'manual'"
+    if old not in row["sql"]:
+        return
+    version = con.execute("PRAGMA schema_version").fetchone()[0]
+    con.execute("PRAGMA writable_schema = ON")
+    con.execute("UPDATE sqlite_master SET sql = REPLACE(sql, ?, ?) WHERE type='table' AND name='jobs'",
+                (old, "'ashby', 'linkedin', 'manual'"))
+    con.execute(f"PRAGMA schema_version = {version + 1}")
+    con.execute("PRAGMA writable_schema = OFF")
 
 
 def connect():
@@ -56,6 +76,7 @@ def connect():
     # The same classifiers ats.py already has, callable from SQL so the
     # Postings filter runs in the WHERE clause instead of a Python loop.
     con.create_function("IS_TARGET_TITLE", 1, lambda title: 1 if ats.is_target_title(title or "") else 0)
+    con.create_function("HAS_TAG", 3, lambda company, source, tag: 1 if tag in companies.tags_for(company, source) else 0)
     con.create_function("SENIORITY_TIER", 1, lambda title: ats.title_seniority_tier(title or ""))
     if not _ready:
         _init(con)
@@ -170,7 +191,7 @@ _LIST_COLS = ("j.id, j.source, j.company, j.title, j.url, j.location, j.posted_t
 
 
 def _job_filter(user_id, status=None, eng_only=True, level_tiers=None, min_score=None, q_text="",
-                company="", source="", since_ts=None, exclude_applied=True):
+                company="", source="", since_ts=None, exclude_applied=True, dedup=False):
     """FROM/WHERE for the Postings list, joined to THIS user's analysis row.
     status 'none' means no analysis row at all. A manual job always passes the
     engineering-title filter -- a job added by hand is wanted by definition."""
@@ -200,12 +221,31 @@ def _job_filter(user_id, status=None, eng_only=True, level_tiers=None, min_score
         where.append("j.source = 'manual'")
     elif source == "auto":
         where.append("j.source != 'manual'")
+    elif source:
+        where.append("HAS_TAG(j.company, j.source, ?) = 1")
+        params.append(source)
     if since_ts is not None:
         where.append("j.first_seen_ts >= ?")
         params.append(since_ts)
     if exclude_applied:
         where.append("NOT EXISTS (SELECT 1 FROM application p WHERE p.user_id = ? AND p.job_id = j.id)")
         params.append(user_id)
+    if dedup and not status:      # a status filter asks about particular records
+        # The same opening can arrive twice (LinkedIn and the company's board,
+        # or a board listing it twice with the same text). Show one: the board's copy over
+        # LinkedIn's, then the one that already has documents, then the oldest.
+        # LinkedIn words locations differently, so it matches on company+title.
+        twin = ("LOWER(k.company) = LOWER(j.company) AND k.id != j.id AND LOWER(TRIM(k.title)) = LOWER(TRIM(j.title)) "
+                "AND (k.source = 'linkedin' OR j.source = 'linkedin' OR (LOWER(k.location) = LOWER(j.location) "
+                "AND k.description_raw = j.description_raw AND LENGTH(j.description_raw) > 200))")
+        where.append(f"NOT EXISTS (SELECT 1 FROM jobs k LEFT JOIN analysis b ON b.job_id = k.id AND b.user_id = ? "
+                     f"WHERE {twin} AND (k.source = 'linkedin', COALESCE(b.status, '') != 'done', k.id) "
+                     f"< (j.source = 'linkedin', COALESCE(a.status, '') != 'done', j.id))")
+        params.append(user_id)
+        if exclude_applied:     # applied to one copy means applied to the opening
+            where.append(f"NOT EXISTS (SELECT 1 FROM jobs k JOIN application p ON p.job_id = k.id AND p.user_id = ? "
+                         f"WHERE {twin})")
+            params.append(user_id)
     return "FROM jobs j LEFT JOIN analysis a ON a.job_id = j.id AND a.user_id = ? WHERE " + " AND ".join(where), params
 
 
@@ -476,3 +516,58 @@ def application_all(user_id):
     for a in apps:
         a["events"] = [e for e in events if e["application_id"] == a["id"]]
     return apps
+
+
+# ── LinkedIn: people who mention hiring, and the outreach drafts for them ──
+OUTREACH_STATUSES = ("draft", "opened", "sent", "skipped")
+
+
+def contact_add(company, name, profile_url, headline="", post_url="", post_text=""):
+    """Idempotent on (company, profile_url); returns the contact id."""
+    with tx() as con:
+        con.execute("INSERT INTO contact (company, name, headline, profile_url, post_url, post_text, found_ts) "
+                    "VALUES (?,?,?,?,?,?,?) ON CONFLICT(company, profile_url) DO UPDATE SET "
+                    "post_url = CASE WHEN excluded.post_text != '' THEN excluded.post_url ELSE post_url END, "
+                    "post_text = CASE WHEN excluded.post_text != '' THEN excluded.post_text ELSE post_text END",
+                    (company, name, headline, profile_url, post_url, post_text, time.time()))
+        return con.execute("SELECT id FROM contact WHERE company = ? AND profile_url = ?",
+                           (company, profile_url)).fetchone()["id"]
+
+
+def outreach_ensure(user_id, job_id, contact_id, note, message):
+    """Creates the draft once; a later find never overwrites text the user edited."""
+    return _run("INSERT OR IGNORE INTO outreach (user_id, job_id, contact_id, note, message, created_ts) "
+                "VALUES (?,?,?,?,?,?)", user_id, job_id, contact_id, note, message, time.time())
+
+
+def outreach_list(user_id, job_ids=None):
+    sql = ("SELECT o.*, c.name, c.headline, c.profile_url, c.post_url, c.post_text, j.company, j.title "
+           "FROM outreach o JOIN contact c ON c.id = o.contact_id JOIN jobs j ON j.id = o.job_id "
+           "WHERE o.user_id = ?")
+    params = [user_id]
+    if job_ids:
+        sql += f" AND o.job_id IN ({','.join('?' * len(job_ids))})"
+        params += list(job_ids)
+    return _all(sql + " ORDER BY j.company, j.id, (c.post_text != '') DESC, c.name", *params)
+
+
+def outreach_get(user_id, outreach_id):
+    return _one("SELECT o.*, c.name, c.profile_url, j.company, j.title FROM outreach o "
+                "JOIN contact c ON c.id = o.contact_id JOIN jobs j ON j.id = o.job_id "
+                "WHERE o.id = ? AND o.user_id = ?", outreach_id, user_id)
+
+
+def outreach_edit(user_id, outreach_id, note, message):
+    return _run("UPDATE outreach SET note = ?, message = ? WHERE id = ? AND user_id = ?",
+                note, message, outreach_id, user_id)
+
+
+def outreach_set_status(user_id, outreach_id, status):
+    if status not in OUTREACH_STATUSES:
+        raise ValueError(f"status must be one of {OUTREACH_STATUSES}")
+    return _run("UPDATE outreach SET status = ?, opened_ts = CASE WHEN ? = 'opened' THEN ? ELSE opened_ts END "
+                "WHERE id = ? AND user_id = ?", status, status, time.time(), outreach_id, user_id)
+
+
+def outreach_opened_since(user_id, since_ts):
+    return _one("SELECT COUNT(*) AS n FROM outreach WHERE user_id = ? AND opened_ts >= ?", user_id, since_ts)["n"]

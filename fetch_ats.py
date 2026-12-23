@@ -163,7 +163,7 @@ def main():
 
     # The ~96 boards are independent hosts, so the network calls run on a pool;
     # the database writes below stay in this one thread.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
         fetched = list(ex.map(_fetch_one, COMPANIES))
 
     for name, ats_name, slug, postings, err in fetched:

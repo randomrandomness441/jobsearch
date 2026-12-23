@@ -16,14 +16,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import apply as apply_mod
 import ats
+import companies
 import auth
 import db
 import gaps
 import links
 import master
 import notify_telegram
+import linkedin
 import pipeline
+import tasks
 import worker
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -81,11 +85,13 @@ def _list_filters(qs):
         "company": one("company").lower(),
         "source": one("source"),
         "since_ts": _days_cutoff(one("days")),
+        "dedup": True,
     }
 
 
 def _job_row(r):
-    return {**r, "status": r["status"] or "none", "seniority_tier": ats.title_seniority_tier(r["title"])}
+    return {**r, "status": r["status"] or "none", "seniority_tier": ats.title_seniority_tier(r["title"]),
+            "tags": companies.tags_for(r["company"], r["source"])}
 
 
 def _public_base_url():
@@ -244,6 +250,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/applications/list":
             return self._json({"applications": db.application_all(uid)})
+        if p == "/api/tasks/status":
+            return self._json({**tasks.status(), "linkedin_logged_in": linkedin.logged_in(),
+                               "opened_today": db.outreach_opened_since(uid, linkedin.start_of_day()),
+                               "daily_limit": linkedin.MAX_OPENED_PER_DAY})
+        if p == "/api/outreach/list":
+            ids = [_int(x, "job_id") for x in qs.get("job_ids", [""])[0].split(",") if x]
+            return self._json({"rows": db.outreach_list(uid, ids or None)})
         if p == "/api/profile/points":
             points = master.point_bank_all(uid, active_only=qs.get("all", ["0"])[0] != "1")
             for pt in points:      # a bracketed draft isn't real resume content yet, nothing to grade
@@ -320,6 +333,76 @@ class Handler(BaseHTTPRequestHandler):
             return self._profile_post(p, b, uid)
         if p.startswith("/api/telegram/"):
             return self._telegram(p, b, uid)
+        if p.startswith("/api/apply/") or p.startswith("/api/linkedin/") or p.startswith("/api/outreach/"):
+            return self._browser_post(p, b, uid, user)
+        self.send_error(404)
+
+    def _start_task(self, kind, argv):
+        if not tasks.start(kind, argv):
+            return self._json({"error": "Another browser task is still running. Wait for it to finish "
+                                        "(or close its window) first."}, 409)
+        return self._json({"started": True, "kind": kind})
+
+    def _job_ids(self, b, limit):
+        ids = b.get("job_ids")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, int) for i in ids):
+            raise BadRequest("job_ids must be a non-empty list of job ids")
+        if len(ids) > limit:
+            raise BadRequest(f"at most {limit} at a time")
+        return list(dict.fromkeys(ids))
+
+    def _browser_post(self, p, b, uid, user):
+        """Everything that opens your browser. Each is a child process (tasks.py), one at a time."""
+        if p == "/api/linkedin/login":
+            return self._start_task("login", ["linkedin.py", "login"])
+        if p == "/api/linkedin/scan-jobs":
+            kw = [k.strip() for k in str(b.get("keywords") or ",".join(linkedin.DEFAULT_KEYWORDS)).split(",") if k.strip()]
+            loc = str(b.get("location") or linkedin.DEFAULT_LOCATION).strip()
+            limit = max(1, min(100, _int(b.get("limit", 100), "limit")))
+            argv = ["linkedin.py", "jobs", "--user", user["email"], "--keywords", ",".join(kw), "--location", loc,
+                    "--limit", str(limit),
+                    "--hours", str(max(1, min(720, _int(b.get("hours", 168), "hours"))))] + (["--remote"] if b.get("remote") else []) \
+                + (["--recommended"] if b.get("recommended") else [])
+            return self._start_task("linkedin-jobs", argv)
+        if p == "/api/apply/run":
+            ids = self._job_ids(b, apply_mod.MAX_BATCH)
+            ready = apply_mod.pending_jobs(uid, 0, apply_mod.MAX_BATCH, ids)
+            if not ready:
+                raise BadRequest("none of these can be applied to yet: they need a finished resume, "
+                                 "must be on Greenhouse/Lever/Ashby/LinkedIn, and not already applied")
+            argv = ["apply.py", "--user", user["email"], "--min-score", "0", "--jobs", ",".join(str(j["id"]) for j in ready)]
+            if b.get("submit"):
+                argv.append("--submit")
+            return self._start_task("apply", argv)
+        if p == "/api/outreach/find":
+            ids = self._job_ids(b, 10)
+            if not all(db.jobs_get(i) for i in ids):
+                return self._json({"error": "no such job"}, 404)
+            return self._start_task("people", ["linkedin.py", "people", "--user", user["email"], "--jobs",
+                                               ",".join(map(str, ids))])
+        if p in ("/api/outreach/edit", "/api/outreach/status", "/api/outreach/initiate"):
+            oid = _int(b.get("id"), "id")
+            row = db.outreach_get(uid, oid)
+            if not row:
+                return self._json({"error": "no such outreach row"}, 404)
+            if p.endswith("edit"):
+                note, message = str(b.get("note", "")).strip(), str(b.get("message", "")).strip()
+                if not note or not message:
+                    raise BadRequest("note and message can't be empty")
+                if len(note) > linkedin.NOTE_LIMIT:
+                    raise BadRequest(f"the connection note is {len(note)} characters; LinkedIn allows {linkedin.NOTE_LIMIT}")
+                db.outreach_edit(uid, oid, note, message)
+                return self._json({"ok": True})
+            if p.endswith("status"):
+                try:
+                    db.outreach_set_status(uid, oid, b.get("status", ""))
+                except ValueError as e:
+                    raise BadRequest(str(e))
+                return self._json({"ok": True})
+            if db.outreach_opened_since(uid, linkedin.start_of_day()) >= linkedin.MAX_OPENED_PER_DAY:
+                return self._json({"error": f"Daily limit of {linkedin.MAX_OPENED_PER_DAY} reached. "
+                                            "Come back tomorrow; slow outreach keeps your account safe."}, 429)
+            return self._start_task("outreach", ["linkedin.py", "outreach", "--user", user["email"], "--id", str(oid)])
         self.send_error(404)
 
     def _jobs_post(self, p, b, uid):

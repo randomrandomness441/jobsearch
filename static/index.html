@@ -24,6 +24,8 @@
 
   <div id="subnav">
     <button id="tab-postings" class="subtab active">Postings</button>
+    <button id="tab-outreach" class="subtab">Outreach</button>
+    <button id="tab-linkedin" class="subtab">LinkedIn</button>
     <button id="tab-applications" class="subtab">Applications</button>
     <button id="tab-profile" class="subtab">Profile</button>
     <button id="tab-gaps" class="subtab">Gaps</button>
@@ -32,6 +34,7 @@
     <button id="btn-manual">+ Add job manually</button>
     <button id="btn-refetch">Fetch new</button>
     <span id="queue-tracker" class="dim"></span>
+    <span id="task-tracker" class="badge badge-in_process" hidden></span>
   </div>
 
   <!-- ── postings view: flat list by default, sorted by score ────────── -->
@@ -50,6 +53,11 @@
         <option value="" selected>any source</option>
         <option value="manual">Manual only</option>
         <option value="auto">Automatic only</option>
+        <option value="my list">My list</option>
+        <option value="linkedin">LinkedIn</option>
+        <option value="grace gong">Grace Gong</option>
+        <option value="yc">YC</option>
+        <option value="nonprofit">Nonprofit</option>
       </select>
       <select id="f-status">
         <option value="">any status</option>
@@ -70,6 +78,14 @@
       <button id="btn-clear-company" class="small">&times; clear</button>
     </div>
 
+    <div id="select-bar" hidden>
+      <b id="sel-count">0 selected</b>
+      <button id="btn-apply-selected" class="primary small" title="Opens a browser and fills the application for each selected job (max 10). You press Submit unless you tick the box.">Apply to selected</button>
+      <label class="inline-check" title="Off by default: you review each form and press Submit yourself"><input id="sel-submit" type="checkbox"> press Submit for me when everything is filled</label>
+      <button id="btn-find-people" class="small" title="Finds people on LinkedIn posting about hiring at these companies and drafts messages. Nothing is sent.">Find people to reach out to</button>
+      <button id="btn-sel-clear" class="small">Clear</button>
+    </div>
+
     <!-- one card per company; optional, toggled on -->
     <div id="company-cards" hidden></div>
 
@@ -80,6 +96,42 @@
       <span id="p-info" class="dim"></span>
       <button id="p-next">Next &rarr;</button>
     </div>
+  </div>
+
+  <!-- ── outreach: company + position | people | draft ─────────────────── -->
+  <div id="view-outreach" class="view" hidden>
+    <p class="dim help-text">People on LinkedIn who recently posted about hiring at a company you selected. Each draft is
+      yours to edit. <b>Initiate</b> opens their profile with the text typed in; you press Send. The app never sends anything,
+      and stops at <span id="ou-limit">15</span> profiles a day (<span id="ou-today">0</span> today) to keep your account safe.</p>
+    <div id="outreach-list"></div>
+  </div>
+
+  <!-- ── linkedin: login and job scan ───────────────────────────────── -->
+  <div id="view-linkedin" class="view" hidden>
+    <h2 class="h2-sm">LinkedIn session</h2>
+    <p class="dim" id="li-status">Checking…</p>
+    <button id="li-login" class="primary">Open LinkedIn to log in</button>
+    <p class="dim help-text">A browser window opens; you sign in yourself (including any verification). Nothing about your
+      login is stored here, the browser keeps the session in <code>data/browser_profile</code>.</p>
+
+    <h2 class="h2-sm mt-md">Scan LinkedIn for jobs</h2>
+    <p class="dim help-text">New postings that pass your title and location filter join the same Postings list as the company
+      boards, and get a tailored resume like any other. Small batches at human speed; LinkedIn restricts accounts that
+      scrape in bulk.</p>
+    <div class="row row-start">
+      <input id="li-keywords" type="text" value="software engineer backend, data engineer, SDE 2" style="flex:2">
+      <input id="li-location" type="text" value="Bengaluru, Karnataka, India" style="flex:1">
+      <label>from <select id="li-source" title="Recommended is LinkedIn Premium's list; it ignores the keywords, location and remote boxes">
+        <option value="recommended" selected>Jobs where you're more likely to hear back</option>
+        <option value="search">Keyword search</option>
+      </select></label>
+      <label class="inline-check"><input id="li-remote" type="checkbox"> remote only</label>
+      <label>posted within <input id="li-hours" type="number" min="1" max="720" value="24" class="w-sm"> h</label>
+      <label>max <input id="li-limit" type="number" min="1" max="100" value="100" class="w-sm" title="New postings to add"></label>
+      <button id="li-scan" class="primary">Scan for jobs</button>
+    </div>
+    <h3 class="h3-manage mt-md">Last browser task</h3>
+    <pre id="li-log" class="tasklog dim">nothing run yet</pre>
   </div>
 
   <!-- ── applications view ──────────────────────────────────────────── -->

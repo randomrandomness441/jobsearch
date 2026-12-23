@@ -53,16 +53,24 @@ class FetchTest(unittest.TestCase):
     # ── location: Bengaluru, Bangalore, Remote ───────────────────────────
     def test_bengaluru_bangalore_and_remote_locations_are_kept(self):
         for i, loc in enumerate(["Bengaluru, Karnataka, India", "Bangalore", "BANGALORE, IN", "Remote",
-                                 "Remote - India", "India (Remote)", "Hybrid - Bengaluru"]):
+                                 "Remote - India", "India (Remote)", "Hybrid - Bengaluru", "Remote - Global", "Anywhere"]):
             self.run_fetch(posting(location=loc, ext=f"keep{i}"))
-        self.assertEqual(db._one("SELECT COUNT(*) n FROM jobs")["n"], 7)
+        self.assertEqual(db._one("SELECT COUNT(*) n FROM jobs")["n"], 9)
 
     def test_other_locations_are_dropped_and_counted(self):
         r = self.run_fetch(*[posting(location=loc) for loc in
                              ["Hyderabad, India", "Pune", "Austin, TX", "Indiana, USA", "London, UK",
-                              "Remotely hosted office"]])
-        self.assertEqual((r["new"], r["skipped_location"]), (0, 6))
+                              "Remotely hosted office", "Remote, Poland", "Remote - United States",
+                              "United States (Remote)", "Remote - Canada"]])
+        self.assertEqual((r["new"], r["skipped_location"]), (0, 10))
         self.assertEqual(db._one("SELECT COUNT(*) n FROM jobs")["n"], 0)
+
+    def test_remote_in_another_country_is_dropped_but_remote_in_india_or_anywhere_is_kept(self):
+        r = self.run_fetch(posting(title="Software Engineer", location="Remote, Poland"),
+                           posting(title="Backend Engineer", location="Remote - India"),
+                           posting(title="Data Engineer", location="Remote"))
+        self.assertEqual(self.stored_titles(), ["Backend Engineer", "Data Engineer"])
+        self.assertEqual(r["skipped_location"], 1)
 
     def test_a_posting_with_no_location_is_judged_on_the_start_of_its_description(self):
         r = self.run_fetch(posting(location="", desc="Join our Bengaluru office. " + "x" * 600, title="Software Engineer"),

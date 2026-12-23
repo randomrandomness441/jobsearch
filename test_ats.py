@@ -163,6 +163,42 @@ for _title in MANAGERS:
          (lambda t: lambda self: self.assertFalse(ats.is_wanted(t, "Bengaluru"), t))(_title))
 
 
+class LocationTests(unittest.TestCase):
+    pass
+
+
+# ── location: Bengaluru / Bangalore, remote in India, or remote with no country ──
+LOCATIONS_ACCEPT = [
+    "Bengaluru", "Bangalore", "BANGALORE, IN", "Bengaluru, Karnataka, India", "Hybrid - Bengaluru",
+    "Remote", "REMOTE", "Remote - India", "India (Remote)", "Remote, India", "Remote in India",
+    "Remote - Global", "Remote (Worldwide)", "Anywhere", "Fully Remote", "Remote - Anywhere",
+    "New York; Remote - India", "Austin / Bengaluru", "Remote, Poland or Bangalore",
+]
+LOCATIONS_REJECT = [
+    "Remote, Poland", "Remote - Poland", "Poland (Remote)", "Remote - United States", "Remote, US", "Remote US",
+    "United States (Remote)", "Remote - Canada", "Remote - UK", "Remote - EMEA", "Remote - Europe",
+    "Remote - Indianapolis", "New York, NY, US; Remote, US", "Remote, UK or Poland",
+    "Hyderabad, India", "Pune", "India", "Mumbai (Hybrid)", "Austin, TX", "Indiana, USA", "London, UK",
+    "Remotely hosted office", "",
+]
+
+for _loc in LOCATIONS_ACCEPT:
+    _add(LocationTests, f"test_accepts_{_slug(_loc)}",
+         (lambda t: lambda self: self.assertTrue(ats.is_target_location(t), t))(_loc))
+for _loc in LOCATIONS_REJECT:
+    _add(LocationTests, f"test_rejects_{_slug(_loc) or 'blank'}",
+         (lambda t: lambda self: self.assertFalse(ats.is_target_location(t), t))(_loc))
+
+
+class LocationDescriptionTests(unittest.TestCase):
+    def test_a_posting_with_no_location_is_judged_on_the_first_500_chars_for_bengaluru_only(self):
+        self.assertTrue(ats.is_target_location("", "Join our Bengaluru office. " + "x" * 600))
+        self.assertTrue(ats.is_target_location("  ", "Based in Bangalore"))
+        self.assertFalse(ats.is_target_location("", "y" * 600 + " Bengaluru"))
+        self.assertFalse(ats.is_target_location("", "Austin based team"))
+        self.assertFalse(ats.is_target_location("", "This is a remote role in Poland"))
+
+
 class WantedTests(unittest.TestCase):
     def test_years_of_experience_in_the_description_are_ignored(self):
         for years in ("2-4 years", "5+ years", "6+ years of experience", "10+ years required", "no years mentioned"):
@@ -171,6 +207,7 @@ class WantedTests(unittest.TestCase):
     def test_a_target_title_in_a_wrong_location_is_not_wanted(self):
         self.assertFalse(ats.is_wanted("Software Engineer", "Austin, TX"))
         self.assertFalse(ats.is_wanted("Software Engineer", "Hyderabad, India"))
+        self.assertFalse(ats.is_wanted("Software Engineer", "Remote, Poland"))
 
     def test_a_wrong_title_in_a_wanted_location_is_not_wanted(self):
         self.assertFalse(ats.is_wanted("Frontend Engineer", "Bengaluru"))
