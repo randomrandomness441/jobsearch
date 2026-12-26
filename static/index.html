@@ -17,37 +17,44 @@
 
 <div id="guest-banner" hidden>
   You're browsing a read-only preview. Ask the admin to whitelist your account for full access
-  (fetch, AI-judge, generate resumes, edit your profile).
+  (fetch, generate resumes, edit your profile).
 </div>
 
 <div id="app">
 
   <div id="subnav">
-    <button id="tab-postings" class="subtab active">Postings</button>
+    <button id="tab-today" class="subtab" hidden>Today</button>
+    <button id="tab-postings" class="subtab">Postings</button>
     <button id="tab-applications" class="subtab">Applications</button>
     <button id="tab-profile" class="subtab">Profile</button>
+    <div id="subnav-spacer"></div>
+    <span id="queue-tracker" class="dim"></span>
+    <span id="task-tracker" class="badge badge-in_process" hidden></span>
+  </div>
+
+  <div id="profilenav" hidden>
+    <button id="tab-me" class="subtab">My details</button>
+    <button id="tab-outreach" class="subtab">Outreach</button>
+    <button id="tab-linkedin" class="subtab">LinkedIn</button>
     <button id="tab-gaps" class="subtab">Gaps</button>
     <button id="tab-admin" class="subtab" hidden>Admin</button>
-    <div id="subnav-spacer"></div>
-    <button id="btn-manual">+ Add job manually</button>
-    <button id="btn-refetch">Fetch new</button>
-    <button id="btn-llm-backfill" title="The only place an AI judgment happens -- never automatic. Judges target-title India/Bangalore postings that are new or stale (point bank changed since last judged).">AI-judge</button>
-    <label>last <input id="f-judge-days" type="number" min="0" value="14" class="w-xs" title="How many days back AI-judge looks, independent of the list filter below. Blank or 0 means any time fetched."> days</label>
-    <details id="more-actions">
-      <summary>More &hellip;</summary>
-      <div class="more-menu">
-        <label>fetched within <input id="f-clear-days" type="number" min="0" value="14" class="w-xs" title="How many days back to clear, independent of the list filter and AI-judge's own day count. Blank or 0 means any time fetched."> days</label>
-        <button id="btn-clear-llm" title="Wipes AI scores for postings fetched in the window above. Does not re-judge -- click AI-judge afterward for that (it already picks up anything not yet judged).">Clear scores</button>
-      </div>
-    </details>
-    <span id="judge-tracker" class="dim"></span>
+  </div>
+
+  <!-- ── today: apply, and get referred ─────────────────────────────── -->
+  <div id="view-today" class="view" hidden>
+    <p id="td-error" class="td-error" role="alert" hidden></p>
+    <div id="td-body"><p class="dim">Loading…</p></div>
   </div>
 
   <!-- ── postings view: flat list by default, sorted by score ────────── -->
-  <div id="view-postings" class="view">
+  <div id="view-postings" class="view" hidden>
+    <div id="postings-actions" class="row">
+      <button id="btn-manual">+ Add job manually</button>
+      <button id="btn-refetch">Fetch new</button>
+    </div>
     <div id="filters">
       <input id="f-search" type="text" placeholder="search company or title…">
-      <label>min score <input id="f-minscore" type="number" min="0" max="100" value="0" class="w-sm" title="Only applies to AI-judged postings -- an unjudged posting has no score yet, so this filter can't touch it"></label>
+      <label>min score <input id="f-minscore" type="number" min="0" max="100" value="0" class="w-sm" title="Only applies to postings that have a score -- one without a score yet always shows"></label>
       <label><input id="f-eng" type="checkbox" checked> engineering roles only</label>
       <select id="f-level" title="Based on your point bank: 4.5 yrs, no people-management experience recorded">
         <option value="core" selected>SDE / Senior (your real target)</option>
@@ -59,12 +66,21 @@
         <option value="" selected>any source</option>
         <option value="manual">Manual only</option>
         <option value="auto">Automatic only</option>
+        <option value="my list">My list</option>
+        <option value="linkedin">LinkedIn</option>
+        <option value="grace gong">Grace Gong</option>
+        <option value="yc">YC</option>
+        <option value="nonprofit">Nonprofit</option>
       </select>
       <select id="f-status">
         <option value="">any status</option>
-        <option value="new">new</option>
-        <option value="queued">queued</option>
-        <option value="generated">generated</option>
+        <option value="none">no resume yet</option>
+        <option value="pending">pending</option>
+        <option value="in_process">in process</option>
+        <option value="retry">retry</option>
+        <option value="done">done</option>
+        <option value="failed">failed</option>
+        <option value="cleared">cleared</option>
       </select>
       <button id="btn-group-by-company" class="small">Group by company</button>
       <span id="f-count" class="dim"></span>
@@ -73,6 +89,14 @@
     <div id="company-scope-chip" hidden>
       Showing: <b id="company-scope-name"></b>
       <button id="btn-clear-company" class="small">&times; clear</button>
+    </div>
+
+    <div id="select-bar" hidden>
+      <b id="sel-count">0 selected</b>
+      <button id="btn-apply-selected" class="primary small" title="Opens a browser and fills the application for each selected job (max 10). You press Submit unless you tick the box.">Apply to selected</button>
+      <label class="inline-check" title="Off by default: you review each form and press Submit yourself"><input id="sel-submit" type="checkbox"> press Submit for me when everything is filled</label>
+      <button id="btn-find-people" class="small" title="Finds people on LinkedIn posting about hiring at these companies and drafts messages. Nothing is sent.">Find people to reach out to</button>
+      <button id="btn-sel-clear" class="small">Clear</button>
     </div>
 
     <!-- one card per company; optional, toggled on -->
@@ -85,6 +109,42 @@
       <span id="p-info" class="dim"></span>
       <button id="p-next">Next &rarr;</button>
     </div>
+  </div>
+
+  <!-- ── outreach: company + position | people | draft ─────────────────── -->
+  <div id="view-outreach" class="view" hidden>
+    <p class="dim help-text">People on LinkedIn who recently posted about hiring at a company you selected. Each draft is
+      yours to edit. <b>Initiate</b> opens their profile with the text typed in; you press Send. The app never sends anything,
+      and stops at <span id="ou-limit">15</span> profiles a day (<span id="ou-today">0</span> today) to keep your account safe.</p>
+    <div id="outreach-list"></div>
+  </div>
+
+  <!-- ── linkedin: login and job scan ───────────────────────────────── -->
+  <div id="view-linkedin" class="view" hidden>
+    <h2 class="h2-sm">LinkedIn session</h2>
+    <p class="dim" id="li-status">Checking…</p>
+    <button id="li-login" class="primary">Open LinkedIn to log in</button>
+    <p class="dim help-text">A browser window opens; you sign in yourself (including any verification). Nothing about your
+      login is stored here, the browser keeps the session in <code>data/browser_profile</code>.</p>
+
+    <h2 class="h2-sm mt-md">Scan LinkedIn for jobs</h2>
+    <p class="dim help-text">New postings that pass your title and location filter join the same Postings list as the company
+      boards, and get a tailored resume like any other. Small batches at human speed; LinkedIn restricts accounts that
+      scrape in bulk.</p>
+    <div class="row row-start">
+      <input id="li-keywords" type="text" value="software engineer backend, data engineer, SDE 2" style="flex:2">
+      <input id="li-location" type="text" value="Bengaluru, Karnataka, India" style="flex:1">
+      <label>from <select id="li-source" title="Recommended is LinkedIn Premium's list; it ignores the keywords, location and remote boxes">
+        <option value="recommended" selected>Jobs where you're more likely to hear back</option>
+        <option value="search">Keyword search</option>
+      </select></label>
+      <label class="inline-check"><input id="li-remote" type="checkbox"> remote only</label>
+      <label>posted within <input id="li-hours" type="number" min="1" max="720" value="24" class="w-sm"> h</label>
+      <label>max <input id="li-limit" type="number" min="1" max="100" value="100" class="w-sm" title="New postings to add"></label>
+      <button id="li-scan" class="primary">Scan for jobs</button>
+    </div>
+    <h3 class="h3-manage mt-md">Last browser task</h3>
+    <pre id="li-log" class="tasklog dim">nothing run yet</pre>
   </div>
 
   <!-- ── applications view ──────────────────────────────────────────── -->
@@ -100,8 +160,8 @@
     </div>
     <p class="dim help-text">
       Every real gap flagged across your scored postings, grouped by what they actually mean
-      (not by exact wording), most-common first. Fix something in your master doc, then rejudge
-      just the postings that flagged it to see if it's actually closed.
+      (not by exact wording), most-common first. Fix something in your master doc, then regenerate
+      the postings that flagged it to see if it's actually closed.
     </p>
     <div id="gaps-list"></div>
   </div>
@@ -111,26 +171,6 @@
     <div id="pf-topbar">
       <button id="btn-masterdoc" class="primary">View master document</button>
       <button id="btn-manage">Manage entries</button>
-    </div>
-
-    <div id="pf-upload-box">
-      <h2>Upload a resume</h2>
-      <p class="dim">.pdf, .docx, .txt or .md &mdash; parsed text shows below for you to review before anything is saved.</p>
-      <div class="row row-start">
-        <input id="pf-upload" type="file" accept=".pdf,.docx,.txt,.md">
-        <button id="pf-upload-btn" class="primary">Extract</button>
-      </div>
-      <button id="pf-paste-toggle" class="link-btn">or paste text instead &rarr;</button>
-      <div id="pf-paste-box" hidden>
-        <textarea id="pf-paste-text" rows="8" placeholder="Paste any text about your work &mdash; a bullet list, notes, an old resume draft, anything."></textarea>
-        <button id="pf-paste-btn" class="primary mt-sm">Extract</button>
-      </div>
-      <span id="pf-upload-status" class="dim"></span>
-    </div>
-
-    <div id="pf-proposal-wrap" hidden>
-      <h2 class="h2-sm">Parsed from your file &mdash; review, then add</h2>
-      <div id="pf-proposal"></div>
     </div>
 
     <div id="pf-telegram-box" class="mt-sm">
@@ -180,20 +220,21 @@
       <input id="pf-show-retired" type="checkbox"> show retired
     </label>
     <div id="pf-points"></div>
-    <div class="row row-start">
-      <button id="pf-consolidate" title="Scans every company for points describing the same real accomplishment, worded differently -- proposes a cleaned-up list to review, never merges silently">Tidy master doc</button>
-    </div>
-  </div>
 
-  <!-- ── tidy review (Tidy master doc results) ─────────────────────── -->
-  <div id="tidy-panel" class="panel" hidden>
-    <button class="close-x" onclick="closeTidy()">✕</button>
-    <h2>Proposed cleanup</h2>
-    <p class="dim help-text">Each box below is one company's full point list after cleanup -- edit it directly if needed, uncheck a company to skip it, then commit.</p>
-    <div id="tidy-body"></div>
-    <div class="row mt-md">
-      <button id="tidy-commit" class="primary">Commit checked</button>
+    <h3 class="h3-manage h3-spaced">Add a point</h3>
+    <p class="dim help-text">Saved exactly as you type it. Nothing rewrites it.</p>
+    <div class="row row-start">
+      <select id="pf-np-type"><option value="role">work experience</option><option value="project">project</option></select>
+      <input id="pf-np-company" type="text" placeholder="company (or project name)" class="w-md">
+      <input id="pf-np-role" type="text" placeholder="role (or project tagline)" class="w-md">
     </div>
+    <div class="row row-start mt-sm">
+      <input id="pf-np-start" type="text" placeholder="start, e.g. 2024-04" class="w-md">
+      <input id="pf-np-end" type="text" placeholder="end (blank = present)" class="w-md">
+      <input id="pf-np-tags" type="text" placeholder="tags, comma separated" class="w-md">
+    </div>
+    <textarea id="pf-np-text" rows="3" placeholder="the accomplishment, as it should read on the resume" class="mt-sm"></textarea>
+    <div class="row row-start mt-sm"><button id="pf-add-point" class="primary">Add point</button></div>
   </div>
 
   <!-- ── master document (read-only, everything on file) ─────────────── -->
@@ -212,7 +253,7 @@
     <p class="dim">Paste the whole posting -- title and location are guessed from the first couple
       of lines and filled in below; check the Title field and fix it if the guess looks wrong
       (e.g. too long, or includes part of the description) before adding. Dedup runs on submit;
-      run AI-judge afterward to get a fit score.</p>
+      the resume and cover letter are generated right after, ahead of the automatic ones.</p>
     <label>Company <input id="m-company" type="text"></label>
     <label>Paste job posting <textarea id="m-text" rows="14" placeholder="Software Development Engineer II&#10;Remote (India)&#10;About Us...&#10;..."></textarea></label>
     <label>Title <input id="m-title" type="text" placeholder="auto-filled from the paste above -- edit if it looks wrong"></label>
