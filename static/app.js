@@ -9,7 +9,10 @@ async function api(path, opts) {
 function post(path, body) {
   return api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
 }
-function esc(s) { return (s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+// Quotes too: the result also goes inside attributes, and titles come from outside sites.
+function esc(s) { return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// Only http(s) links are ever clickable.
+function safeUrl(u) { return /^https?:\/\//i.test(u || '') ? u : ''; }
 function scoreClass(s) { return s == null ? 'score-lo' : s >= 80 ? 'score-hi' : s >= 60 ? 'score-mid' : 'score-lo'; }
 function fmtDate(ts) { return ts ? new Date(ts * 1000).toLocaleDateString() : ''; }
 // Files come from one route; the server finds the folder from the user's own
@@ -243,7 +246,7 @@ async function openJob(id) {
   panel.innerHTML = `
     <button class="close-x" onclick="closeJob()">✕</button>
     <div class="jd-title">${esc(j.title)}</div>
-    <div class="jd-company">${esc(j.company)} ${j.url ? `· <a href="${esc(j.url)}" target="_blank">posting ↗</a>` : ''}</div>
+    <div class="jd-company">${esc(j.company)} ${safeUrl(j.url) ? `· <a href="${esc(j.url)}" target="_blank" rel="noopener">posting ↗</a>` : ''}</div>
     <div class="row" style="justify-content:flex-start;gap:8px;margin-top:10px">
       <button id="jd-regen" ${status === 'in_process' ? 'disabled' : ''} class="${status === 'none' || status === 'cleared' ? 'primary' : ''}">${
         status === 'none' ? 'Generate resume + cover letter' : status === 'cleared' ? 'Generate again' : 'Regenerate'}</button>
@@ -481,38 +484,33 @@ async function loadGaps(force) {
 document.getElementById('btn-gaps-refresh').onclick = () => loadGaps(true);
 
 // ── wiring ───────────────────────────────────────────────────────────
+// Views reached through Profile: setup and the less frequent tools.
+const PROFILE_VIEWS = ['profile', 'outreach', 'linkedin', 'gaps', 'admin'];
 function showView(name) {
-  document.getElementById('view-postings').hidden = name !== 'postings';
-  document.getElementById('view-applications').hidden = name !== 'applications';
-  document.getElementById('view-profile').hidden = name !== 'profile';
-  document.getElementById('view-gaps').hidden = name !== 'gaps';
-  document.getElementById('view-outreach').hidden = name !== 'outreach';
-  document.getElementById('view-linkedin').hidden = name !== 'linkedin';
-  document.getElementById('tab-outreach').classList.toggle('active', name === 'outreach');
-  document.getElementById('tab-linkedin').classList.toggle('active', name === 'linkedin');
-  document.getElementById('view-admin').hidden = name !== 'admin';
-  document.getElementById('tab-postings').classList.toggle('active', name === 'postings');
-  document.getElementById('tab-applications').classList.toggle('active', name === 'applications');
-  document.getElementById('tab-profile').classList.toggle('active', name === 'profile');
-  document.getElementById('tab-gaps').classList.toggle('active', name === 'gaps');
-  document.getElementById('tab-admin').classList.toggle('active', name === 'admin');
+  for (const v of ['today', 'postings', 'applications', ...PROFILE_VIEWS]) {
+    document.getElementById('view-' + v).hidden = name !== v;
+  }
+  const inProfile = PROFILE_VIEWS.includes(name);
+  for (const t of ['today', 'postings', 'applications', 'outreach', 'linkedin', 'gaps', 'admin']) {
+    document.getElementById('tab-' + t).classList.toggle('active', name === t);
+  }
+  document.getElementById('tab-profile').classList.toggle('active', inProfile);
+  document.getElementById('tab-me').classList.toggle('active', name === 'profile');
+  document.getElementById('profilenav').hidden = !inProfile;
+  document.getElementById('app').classList.toggle('on-today', name === 'today');
+  if (name === 'today') loadToday(); else if (!applyWaiting) clearTimeout(todayTimer);
   if (name === 'applications') loadApplications();
   if (name === 'gaps') loadGaps();
   if (name === 'outreach') loadOutreach();
   if (name === 'linkedin') pollTask();
   if (name === 'admin') loadAdminUsers();
-  if (name === 'profile') {
-    loadTelegramConfig();
-  }
+  if (name === 'profile') loadTelegramConfig();
 }
 
-document.getElementById('tab-postings').onclick = () => showView('postings');
-document.getElementById('tab-applications').onclick = () => showView('applications');
-document.getElementById('tab-profile').onclick = () => showView('profile');
-document.getElementById('tab-admin').onclick = () => showView('admin');
-document.getElementById('tab-gaps').onclick = () => showView('gaps');
-document.getElementById('tab-outreach').onclick = () => showView('outreach');
-document.getElementById('tab-linkedin').onclick = () => showView('linkedin');
+for (const t of ['today', 'postings', 'applications', 'profile', 'outreach', 'linkedin', 'gaps', 'admin']) {
+  document.getElementById('tab-' + t).onclick = () => showView(t);
+}
+document.getElementById('tab-me').onclick = () => showView('profile');
 document.getElementById('btn-manual').onclick = openManual;
 document.getElementById('m-cancel').onclick = closeManual;
 document.getElementById('m-submit').onclick = submitManual;
@@ -938,6 +936,7 @@ async function loadSession() {
     }
   }
   document.getElementById('tab-admin').hidden = session.role !== 'admin';
+  document.getElementById('tab-today').hidden = session.role !== 'admin';
   return session;
 }
 
@@ -1003,6 +1002,11 @@ async function pollTask() {
   if (wasRunning && !st.running) {                      // a task just finished: refresh what it changed
     loadJobs();
     if (!document.getElementById('view-outreach').hidden) loadOutreach();
+    if (!document.getElementById('view-today').hidden || applyWaiting) loadToday();
+  }
+  if (wasRunning && !st.running && st.exit_code) {
+    todayError(st.kind === 'outreach' ? 'The message could not be opened. Check you are logged in under Profile, LinkedIn.'
+      : 'The last step did not finish. Please try again.');
   }
   wasRunning = st.running;
   taskTimer = setTimeout(pollTask, st.running ? 3000 : 15000);
@@ -1037,9 +1041,9 @@ async function loadOutreach() {
         <div class="ou-job">${i === 0 ? `<b>${esc(r.company)}</b><div>${esc(r.title)}</div>
           <div class="dim ou-count">${list.length} ${list.length === 1 ? 'person' : 'people'}</div>` : ''}</div>
         <div class="ou-person">
-          <a href="${esc(r.profile_url)}" target="_blank" rel="noopener"><b>${esc(r.name)}</b></a>
+          ${safeUrl(r.profile_url) ? `<a href="${esc(r.profile_url)}" target="_blank" rel="noopener"><b>${esc(r.name)}</b></a>` : `<b>${esc(r.name)}</b>`}
           <div class="dim">${esc(r.headline)}</div>
-          ${r.post_text ? `<div class="ou-post">“${esc(r.post_text.slice(0, 220))}”${r.post_url ? ` <a href="${esc(r.post_url)}" target="_blank" rel="noopener">post</a>` : ''}</div>`
+          ${r.post_text ? `<div class="ou-post">“${esc(r.post_text.slice(0, 220))}”${safeUrl(r.post_url) ? ` <a href="${esc(r.post_url)}" target="_blank" rel="noopener">post</a>` : ''}</div>`
                         : '<div class="dim ou-post">Found by job title, no hiring post</div>'}
         </div>
         <div class="ou-draft" data-id="${r.id}">
@@ -1071,6 +1075,178 @@ async function loadOutreach() {
   });
 }
 
-loadSession();
+// ── today: two tracks, two buttons ───────────────────────────────────────
+// The app fills pages; the user presses Submit / Send.
+let today = null, todayTimer = null, todaySeq = 0, todayShown = '', loadFailed = false;
+let applyWaiting = null;        // job ids to open as soon as their resumes are written
+let applyStage = '';            // button text while a request is in flight
+const tried = new Set();        // forms were opened for these: offer "I applied"
+const emailed = new Set();      // outreach ids whose email draft was opened: offer "Sent"
+
+function todayError(msg) {
+  const el = document.getElementById('td-error');
+  el.hidden = !msg;
+  el.textContent = msg || '';
+}
+
+async function loadToday() {
+  clearTimeout(todayTimer);
+  const seq = ++todaySeq;
+  let data;
+  try { data = await api('/api/today'); }
+  catch (e) {
+    if (seq !== todaySeq) return;
+    loadFailed = true;
+    todayError('Could not load this screen. Trying again…');
+    todayTimer = setTimeout(loadToday, 5000);
+    return;
+  }
+  if (seq !== todaySeq) return;            // a newer request is already on its way
+  if (loadFailed) { loadFailed = false; todayError(''); }
+  today = data;
+  if (data.task.kind === 'apply') data.apply.forEach(j => { if (j.resume === 'ready') tried.add(j.job_id); });
+  openWhenWritten();
+  renderToday();
+  // Keeps going on other tabs while resumes are being written, so the forms still open.
+  if (applyWaiting || data.task.running || data.apply.some(j => j.resume === 'making')) {
+    todayTimer = setTimeout(loadToday, 3000);
+  }
+}
+
+// Opens the forms once, after the last resume of the clicked batch is written.
+function openWhenWritten() {
+  if (!applyWaiting) return;
+  const jobs = today.apply.filter(j => applyWaiting.includes(j.job_id));
+  if (jobs.length && (jobs.some(j => j.resume === 'making') || today.task.running)) return;
+  applyWaiting = null;
+  if (!jobs.length) return;                // all skipped meanwhile
+  const ids = jobs.filter(j => j.resume === 'ready').map(j => j.job_id);
+  if (ids.length < jobs.length) {
+    todayError(ids.length ? 'Some resumes could not be written. Opening the others.' : 'The resumes could not be written. Try again.');
+  }
+  if (!ids.length) return;
+  applyStage = 'Opening forms…';
+  post('/api/apply/run', {job_ids: ids})
+    .then(() => ids.forEach(id => tried.add(id)), e => todayError(e.message))
+    .then(() => { applyStage = ''; return loadToday(); })
+    .then(pollTask);
+}
+
+async function startApply() {
+  todayError('');
+  const ids = today.apply.map(j => j.job_id);
+  const missing = today.apply.filter(j => j.resume === 'none').map(j => j.job_id);
+  applyStage = 'Writing resumes…';
+  renderToday();
+  try {
+    if (missing.length) await post('/api/today/resumes', {job_ids: missing});
+    applyWaiting = ids;
+  } catch (e) { todayError(e.message); }
+  applyStage = '';
+  await loadToday();
+}
+
+// What "Reach out" does next: open the best job's next person, else find people; null if neither.
+function reachStep(d) {
+  const next = d.refer.flatMap(j => j.people).find(p => p.status === 'draft');
+  if (next && !d.limit_reached) return ['/api/outreach/initiate', {id: next.outreach_id}];
+  const ids = d.refer.filter(j => !j.people.length).map(j => j.job_id);
+  return ids.length ? ['/api/outreach/find', {job_ids: ids}] : null;
+}
+
+async function todayPost(path, body) {
+  todayError('');
+  try { await post(path, body); }
+  catch (e) { todayError(e.message); todayShown = ''; }   // redraw, so a disabled button comes back
+  await loadToday();
+  pollTask();
+}
+
+// A Gmail compose window with everything typed; the user presses Send.
+function gmailUrl(j, p) {
+  return 'https://mail.google.com/mail/?view=cm&fs=1&' + new URLSearchParams(
+    {to: p.email, su: `Referral for ${j.title} at ${j.company}`, body: p.message || ''});
+}
+
+function personRow(j, p) {
+  const done = p.status === 'sent' || p.status === 'skipped';
+  const mail = p.email ? `<a class="td-mail" data-id="${p.outreach_id}" href="${esc(gmailUrl(j, p))}" target="_blank" rel="noopener">Email</a>` : '';
+  const sent = p.status === 'opened' || emailed.has(p.outreach_id)
+    ? `<button class="small" data-act="sent" data-id="${p.outreach_id}">Sent</button>` : '';
+  const acts = done ? `<span class="td-state">${p.status === 'sent' ? 'Sent' : 'Skipped'}</span>`
+    : `${mail}${sent}<button class="td-quiet" data-act="pskip" data-id="${p.outreach_id}" aria-label="Skip ${esc(p.name)}">Skip</button>`;
+  return `<li class="${done ? 'td-done' : ''}"><div class="td-who" title="${esc(p.headline)}">${esc(p.name)} <span>${esc(p.headline)}</span></div>
+    <div class="td-acts">${acts}</div></li>`;
+}
+
+function todayRow(j, track, second, actions, below = '') {
+  const title = safeUrl(j.url)
+    ? `<a href="${esc(j.url)}" target="_blank" rel="noopener">${esc(j.title)}</a>` : esc(j.title);
+  return `<li><div class="td-job"><b>${esc(j.company)}</b><div>${title}</div>${second}</div>
+    <div class="td-acts">${actions}
+      <button class="td-quiet" data-act="skip" data-track="${track}" data-id="${j.job_id}" aria-label="Skip ${esc(j.company)}">Skip</button></div>${below}</li>`;
+}
+
+function todayCard(title, button, note, rows, empty) {
+  return `<section class="td-card"><h2>${title}</h2>` + (rows.length
+    ? `${button}${note ? `<p class="td-note">${note}</p>` : ''}<ul class="td-list">${rows.join('')}</ul>`
+    : `<p class="dim">${empty}</p>`) + '</section>';
+}
+
+function todayButton(act, label, disabled) {
+  return `<button class="primary td-main" data-act="${act}" ${disabled ? 'disabled' : ''}>${label}</button>`;
+}
+
+function todayHtml(d) {
+  const kind = d.task.running ? d.task.kind : null;
+  const applyText = kind === 'apply' ? 'Review and press Submit in the other window'
+    : applyStage || (applyWaiting ? 'Writing resumes…' : 'Apply');
+  const applyRows = d.apply.map(j => todayRow(j, 'apply', j.why ? `<div class="td-why" title="${esc(j.why)}">${esc(j.why)}</div>` : '',
+    tried.has(j.job_id) && !kind ? `<button class="small" data-act="applied" data-id="${j.job_id}">I applied</button>` : ''));
+
+  const reachText = kind === 'people' ? 'Finding people…' : kind === 'outreach' ? 'Press Send in the other window, then close it' : 'Reach out';
+  const referRows = d.refer.map(j => {
+    const more = !kind && j.people.length && j.people.length < 5
+      ? `<button class="td-quiet" data-act="more" data-id="${j.job_id}" aria-label="Find more people at ${esc(j.company)}">Find more</button>` : '';
+    const people = j.people.length ? `<ul class="td-people">${j.people.map(p => personRow(j, p)).join('')}</ul>` : '';
+    return todayRow(j, 'refer', '', more, people);
+  });
+  const reachNote = kind === 'apply' ? 'Close the application window first.'
+    : d.limit_reached ? `You have opened ${d.daily_limit} profiles today, which is the daily limit. Come back tomorrow.` : '';
+
+  return todayCard('Apply', todayButton('apply', applyText, kind === 'apply' || applyStage || applyWaiting), '',
+      applyRows, 'No jobs to apply to right now.') +
+    todayCard('Get referred', todayButton('reach', reachText, kind || !reachStep(d)),
+      reachNote, referRows, 'Nobody to ask right now.');
+}
+
+// Redraws only when something changed, so polling does not steal focus.
+function renderToday() {
+  const body = document.getElementById('td-body');
+  const html = todayHtml(today);
+  if (html === todayShown) return;
+  const focus = body.contains(document.activeElement) ? document.activeElement.dataset : {};
+  todayShown = html;
+  body.innerHTML = html;
+  if (focus.act) body.querySelector(`[data-act="${focus.act}"]${focus.id ? `[data-id="${focus.id}"]` : ''}`)?.focus();
+}
+
+document.getElementById('td-body').addEventListener('click', e => {
+  const mail = e.target.closest('a.td-mail');
+  if (mail) { emailed.add(+mail.dataset.id); setTimeout(renderToday, 0); return; }   // after the link has opened
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const act = btn.dataset.act, id = +btn.dataset.id;
+  btn.disabled = true;
+  if (act === 'apply') startApply();
+  else if (act === 'reach') todayPost(...reachStep(today));
+  else if (act === 'more') todayPost('/api/outreach/find', {job_ids: [id]});
+  else if (act === 'pskip') todayPost('/api/outreach/status', {id, status: 'skipped'});
+  else if (act === 'sent') todayPost('/api/outreach/status', {id, status: 'sent'});
+  else if (act === 'applied') todayPost('/api/jobs/mark-applied', {job_id: id});
+  else todayPost('/api/today/skip', {job_id: id, track: btn.dataset.track});
+});
+
+loadSession().then(s => showView(s.role === 'admin' ? 'today' : 'postings'), () => showView('postings'));
 loadJobs();
 pollTask();

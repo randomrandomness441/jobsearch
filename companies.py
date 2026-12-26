@@ -59,7 +59,7 @@ MINE = [
     # third verified batch -- sourced from a LinkedIn Bangalore search result
     # the owner pasted; each slug below was live-checked (HTTP 200, real job
     # count) same as every other row. Microsoft/Nike/Atlassian/Flipkart/
-    # Rippling/Aerospike/Navigator/Zamp/Neo/Ambient.ai from that same list
+    # Rippling/Aerospike/Navigator/Zamp/Neo from that same list
     # are NOT on Greenhouse/Lever/Ashby under any slug tried -- same
     # situation as HashiCorp above, dropped rather than guessed.
     ("Gather AI", "greenhouse", "gatherai"),
@@ -598,6 +598,33 @@ YC = [
     ("Xendit", "greenhouse", "xendit"),
     ("Y Combinator", "ashby", "ycombinator"),
     ("Zensors", "ashby", "zensors"),
+    # AI companies from the yc-oss directory (checked 2026-12-26)
+    ("Abundant", "ashby", "abundant"),
+    ("B12", "greenhouse", "b12"),
+    ("Reacher", "ashby", "reacher"),
+]
+
+# AI and AI-infrastructure companies (checked 2026-12-26). Each board answered and
+# had an engineering posting in Bengaluru or remote with no other country required.
+# Prophet Security and Vectara say "Remote" without naming a country, so whether
+# they hire from India is unconfirmed.
+AI = [
+    ("Acceldata", "lever", "acceldata"),
+    ("Ambient.ai", "ashby", "ambient.ai"),
+    ("Anyscale", "ashby", "anyscale"),
+    ("Articul8", "ashby", "articul8"),
+    ("CodeRabbit", "ashby", "coderabbit"),
+    ("Ema", "ashby", "ema"),
+    ("Endor Labs", "greenhouse", "endorlabs"),
+    ("Inferact", "ashby", "inferact"),
+    ("Kong", "ashby", "kong"),
+    ("Neuron7", "lever", "neuron7"),
+    ("Prophet Security", "ashby", "prophet-security"),
+    ("Smallest AI", "ashby", "smallest"),
+    ("Starburst", "greenhouse", "starburst"),
+    ("StarTree", "greenhouse", "startree"),
+    ("TrueFoundry", "greenhouse", "truefoundry"),
+    ("Vectara", "greenhouse", "vectara"),
 ]
 
 # companies already in MINE that also appear in the other two sources
@@ -611,13 +638,14 @@ NONPROFIT = [
     ("Karya", "greenhouse", "karya"),
 ]
 
-COMPANIES = MINE + GRACE + YC + NONPROFIT
+COMPANIES = MINE + GRACE + YC + AI + NONPROFIT
 
 
 _norm = lambda s: "".join(c for c in s.lower() if c.isalnum())
 _TAGS = [("my list", {_norm(n) for n, _, _ in MINE}),
          ("grace gong", {_norm(n) for n, _, _ in GRACE} | {_norm(n) for n in ALSO_GRACE}),
          ("yc", {_norm(n) for n, _, _ in YC} | {_norm(n) for n in ALSO_YC}),
+         ("ai", {_norm(n) for n, _, _ in AI}),
          ("nonprofit", {_norm(n) for n, _, _ in NONPROFIT})]
 
 

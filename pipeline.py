@@ -874,6 +874,31 @@ def _run(user_id, job_id, attempt, tmp_dir):
         items=rendered["items"])
 
 
+def score_only(user_id, job_id):
+    """Score one pending job without making a resume: no claim, no attempt
+    used, no files, status stays pending. False if no usable score came back."""
+    llm.set_budget(BUDGET_SECONDS)
+    try:
+        job = db.jobs_get(job_id)
+        profile, point_bank = master.profile_all(user_id), master.point_bank_all(user_id)
+        try:
+            years = float(profile.get("years_experience") or 0)
+        except ValueError:
+            years = 0.0
+        scored = score_requirements(job, profile, point_bank, years)
+        requirements = _clean_requirements(scored["requirements"], {p["id"] for p in point_bank}) if scored else []
+        if not requirements:          # a reply with nothing judged would read as a real score of 0
+            return False
+        db.analysis_set_score(user_id, job_id, scored["score"], scored["reason"], llm.last_provider(), requirements)
+        return True
+    except Exception:
+        traceback.print_exc()
+        return False
+    finally:
+        llm.take_usage()
+        llm.clear_budget()
+
+
 def process_one(user_id, job_id):
     """Run one claimed analysis row to completion. Returns the status it
     ended in: 'done', 'retry' or 'failed'."""

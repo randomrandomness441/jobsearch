@@ -23,22 +23,35 @@
 <div id="app">
 
   <div id="subnav">
-    <button id="tab-postings" class="subtab active">Postings</button>
-    <button id="tab-outreach" class="subtab">Outreach</button>
-    <button id="tab-linkedin" class="subtab">LinkedIn</button>
+    <button id="tab-today" class="subtab" hidden>Today</button>
+    <button id="tab-postings" class="subtab">Postings</button>
     <button id="tab-applications" class="subtab">Applications</button>
     <button id="tab-profile" class="subtab">Profile</button>
-    <button id="tab-gaps" class="subtab">Gaps</button>
-    <button id="tab-admin" class="subtab" hidden>Admin</button>
     <div id="subnav-spacer"></div>
-    <button id="btn-manual">+ Add job manually</button>
-    <button id="btn-refetch">Fetch new</button>
     <span id="queue-tracker" class="dim"></span>
     <span id="task-tracker" class="badge badge-in_process" hidden></span>
   </div>
 
+  <div id="profilenav" hidden>
+    <button id="tab-me" class="subtab">My details</button>
+    <button id="tab-outreach" class="subtab">Outreach</button>
+    <button id="tab-linkedin" class="subtab">LinkedIn</button>
+    <button id="tab-gaps" class="subtab">Gaps</button>
+    <button id="tab-admin" class="subtab" hidden>Admin</button>
+  </div>
+
+  <!-- ── today: apply, and get referred ─────────────────────────────── -->
+  <div id="view-today" class="view" hidden>
+    <p id="td-error" class="td-error" role="alert" hidden></p>
+    <div id="td-body"><p class="dim">Loading…</p></div>
+  </div>
+
   <!-- ── postings view: flat list by default, sorted by score ────────── -->
-  <div id="view-postings" class="view">
+  <div id="view-postings" class="view" hidden>
+    <div id="postings-actions" class="row">
+      <button id="btn-manual">+ Add job manually</button>
+      <button id="btn-refetch">Fetch new</button>
+    </div>
     <div id="filters">
       <input id="f-search" type="text" placeholder="search company or title…">
       <label>min score <input id="f-minscore" type="number" min="0" max="100" value="0" class="w-sm" title="Only applies to postings that have a score -- one without a score yet always shows"></label>

@@ -2,7 +2,7 @@
 
     python3 linkedin.py login                       # once: opens LinkedIn, you sign in (nothing is stored by us)
     python3 linkedin.py jobs --limit 25             # add new matching jobs to the central jobs table
-    python3 linkedin.py people --jobs 12,15,40      # find people posting about hiring at those companies, draft messages
+    python3 linkedin.py people --jobs 12,15,40      # find up to 5 people to ask at those companies, draft messages
     python3 linkedin.py outreach --id 7             # open that person's profile with the draft typed in; YOU press Send
 
 Why it is built this way. LinkedIn's terms forbid bots and scraping, and an account that bursts
@@ -31,6 +31,7 @@ MARKER = os.path.join(db.DATA_DIR, "linkedin_logged_in")
 NOTE_LIMIT = 200                       # connection-request note length that works on every account type
 MAX_OPENED_PER_DAY = 15                # profiles opened for outreach per day
 MAX_COMPANIES_PER_RUN = 6
+PEOPLE_PER_JOB = 5
 MAX_PAGES_PER_KEYWORD = 8               # LinkedIn shows 25 results a page
 DEFAULT_KEYWORDS = ["software engineer backend", "data engineer", "SDE 2"]
 DEFAULT_LOCATION = "Bengaluru, Karnataka, India"
@@ -57,6 +58,42 @@ def is_hiring_post(text, company):
     return bool(_HIRING.search(text or "")) and any(t in low for t in _company_tokens(company))
 
 
+_RECRUITER = re.compile(r"recruit|talent|\bhr\b|human resources|people (?:partner|operations)|hiring manager|"
+                        r"engineering manager|(?:head|director|vp) of (?:engineering|data)|\bcto\b|founder", re.I)
+_ENGINEER = re.compile(r"engineer|developer|\bsde\b|\bswe\b|architect", re.I)
+
+
+def works_at(headline, company):
+    """The headline names the company, other than as a past employer ("ex-Acme")."""
+    text = (headline or "").lower()
+    names = "|".join(re.escape(t) for t in sorted(_company_tokens(company), key=len, reverse=True))
+    text = re.sub(rf"\b(?:ex|former(?:ly)?|previously)\b[\s@:-]*(?:at\s+)?(?:{names})(?!\w)", "", text)
+    return bool(re.search(rf"(?<!\w)(?:{names})(?!\w)", text))
+
+
+def rank_people(people, company):
+    """Who to ask, best first: people with a hiring post, then recruiters and hiring managers,
+    then engineers. The last two only if their headline names the company. One entry per profile."""
+    best = {}
+    for p in people:
+        if p["text"] and is_hiring_post(p["text"], company):
+            rank = 0
+        else:
+            p = {**p, "text": "", "post_url": ""}       # not a hiring post: the draft must not mention it
+            if not works_at(p["headline"], company):
+                continue
+            if _RECRUITER.search(p["headline"]):
+                rank = 1
+            elif _ENGINEER.search(p["headline"]):
+                rank = 2
+            else:
+                continue
+        url = p["profile_url"]
+        if url not in best or rank < best[url][0]:
+            best[url] = (rank, p)
+    return [p for _, p in sorted(best.values(), key=lambda x: x[0])]
+
+
 def first_name(name):
     parts = re.sub(r"[^\w\s.'-]", " ", name or "").split()
     parts = [p for p in parts if p.lower().rstrip(".") not in ("dr", "mr", "ms", "mrs", "prof")]
@@ -79,19 +116,19 @@ def draft_messages(profile, job, contact):
     yrs = str(profile.get("years_experience", "")).strip()
     who = f"a {title} with {yrs} years of experience" if yrs else f"a {title}"
     role, company = job["title"], job["company"]
-    saw = f"saw your post about hiring at {company}" if contact.get("post_text") else f"I'm interested in {company}"
+    saw = f"saw your post about hiring at {company}" if contact.get("post_text") else f"I'm reaching out about {company}"
     candidates = [
-        f"{hi}, {saw}. I'm {who} and applied for the {role} role. Happy to share my resume if useful.",
-        f"{hi}, {saw}. I'm {who} and applied for the {role} role. Would love a pointer.",
-        f"{hi}, I applied for the {role} role at {company}. Happy to share my resume.",
-        f"{hi}, I applied for the {role} role at {company}. Would love a quick pointer.",
+        f"{hi}, {saw}. I'm {who} interested in the {role} role. Happy to share my resume if useful.",
+        f"{hi}, {saw}. I'm {who} interested in the {role} role. Would love a pointer.",
+        f"{hi}, I'm interested in the {role} role at {company}. Happy to share my resume.",
+        f"{hi}, I'm interested in the {role} role at {company}. Would love a quick pointer.",
     ]
     note = next((c for c in candidates if len(c) <= NOTE_LIMIT), candidates[-1][:NOTE_LIMIT].rsplit(" ", 1)[0])
     links = " ".join(f"{k}: {profile[k]}" for k in ("linkedin", "github", "portfolio") if profile.get(k))
-    message = (f"{hi},\n\n{saw[0].upper() + saw[1:]}. I'm {who}, and I've just applied for the {role} role"
+    message = (f"{hi},\n\n{saw[0].upper() + saw[1:]}. I'm {who}, and I'm interested in the {role} role"
                f"{' (' + job['url'] + ')' if job.get('url') else ''}. "
                f"I'd be grateful if you could point me to the right person or let me know if there's anything "
-               f"I should add to my application. I can send my resume and a short cover note.\n\n"
+               f"you'd suggest. I can send my resume and a short cover note.\n\n"
                f"{links}\n\nThanks,\n{profile.get('name', '')}").strip()
     return note, message
 
@@ -308,42 +345,52 @@ def scan_jobs(user_id, keywords, location, limit=25, remote=False, hours=168, re
 
 # ── 2. people who mention hiring ─────────────────────────────────────────
 def scan_people(user_id, job_ids):
+    """Tops each job up to PEOPLE_PER_JOB people; anyone already listed for it is left as they are."""
     _require_login()
-    jobs = [db.jobs_get(i) for i in job_ids]
-    jobs = [j for j in jobs if j]
-    by_company = {}
-    for j in jobs:
-        by_company.setdefault(j["company"], []).append(j)
+    by_company, have = {}, {}
+    for j in filter(None, map(db.jobs_get, job_ids)):
+        have[j["id"]] = {o["profile_url"] for o in db.outreach_list(user_id, [j["id"]])}
+        if len(have[j["id"]]) < PEOPLE_PER_JOB:
+            by_company.setdefault(j["company"], []).append(j)
     companies = list(by_company)[:MAX_COMPANIES_PER_RUN]
     if len(by_company) > len(companies):
         print(f"Capped at {MAX_COMPANIES_PER_RUN} companies per run; run again for the rest.")
     found = 0
-    with Browser() as b:
-        for company in companies:
-            people = []
-            _goto(b.page, f"https://www.linkedin.com/search/results/content/?keywords={quote(f'hiring {company}')}"
-                          f"&datePosted=%22past-week%22&sortBy=%22date_posted%22")
-            for p in b.page.evaluate(EXTRACT_PEOPLE):
-                if p["text"] and is_hiring_post(p["text"], company):
-                    people.append(p)
-            people = people[:5]
-            if len(people) < 3:                                  # fall back to the people who hire there
-                _pause()
-                _goto(b.page, f"https://www.linkedin.com/search/results/people/?keywords={quote(company + ' recruiter')}")
-                have = {p["profile_url"] for p in people}
-                people += [p for p in b.page.evaluate(EXTRACT_PEOPLE)
-                           if p["profile_url"] not in have and company.lower().split()[0] in p["headline"].lower()][:3 - len(people)]
-            print(f"{company}: {len(people)} people ({sum(1 for p in people if p['text'])} with a hiring post)")
-            for p in people:
-                cid = db.contact_add(company, p["name"], p["profile_url"], p["headline"], p["post_url"], p["text"])
-                contact = {"name": p["name"], "post_text": p["text"]}
-                for j in by_company[company]:
-                    note, msg = draft_for(user_id, j, contact)
-                    db.outreach_ensure(user_id, j["id"], cid, note, msg)
-                found += 1
-            _pause(4, 9)
+    if companies:
+        with Browser() as b:
+            for company in companies:
+                found += _people_at(b.page, user_id, company, by_company[company], have)
+                _pause(4, 9)
     print(f"\n{found} people found. Open the Outreach tab to review the drafts.")
     return found
+
+
+def _people_at(page, user_id, company, jobs, have):
+    """Search hiring posts, then recruiters, then engineers, stopping once every job is full."""
+    searches = [f"https://www.linkedin.com/search/results/content/?keywords={quote(f'hiring {company}')}"
+                f"&datePosted=%22past-week%22&sortBy=%22date_posted%22"]
+    searches += [f"https://www.linkedin.com/search/results/people/?keywords={quote(f'{company} {role}')}"
+                 for role in ("recruiter", "engineer")]
+    seen, ranked = [], []
+    for i, url in enumerate(searches):
+        if i:
+            if all(sum(p["profile_url"] not in have[j["id"]] for p in ranked) >= PEOPLE_PER_JOB - len(have[j["id"]])
+                   for j in jobs):
+                break
+            _pause()
+        _goto(page, url)
+        seen += page.evaluate(EXTRACT_PEOPLE)
+        ranked = rank_people(seen, company)
+    added = set()
+    for j in jobs:
+        fresh = [p for p in ranked if p["profile_url"] not in have[j["id"]]][:PEOPLE_PER_JOB - len(have[j["id"]])]
+        for p in fresh:
+            cid = db.contact_add(company, p["name"], p["profile_url"], p["headline"], p["post_url"], p["text"])
+            note, msg = draft_for(user_id, j, {"name": p["name"], "post_text": p["text"]})
+            db.outreach_ensure(user_id, j["id"], cid, note, msg)
+            added.add(p["profile_url"])
+    print(f"{company}: {len(added)} new people")
+    return len(added)
 
 
 # ── 3. initiate: open the compose box with the draft typed in; you press Send ──

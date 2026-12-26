@@ -58,6 +58,66 @@ class Drafts(unittest.TestCase):
         self.assertNotIn("years", note)                              # no experience claim without the data
 
 
+def found(name, headline, text=""):
+    return {"name": name, "profile_url": f"https://l/in/{name}", "headline": headline, "text": text, "post_url": "p" if text else ""}
+
+
+class People(unittest.TestCase):
+    def test_order_and_company_filter(self):
+        ranked = linkedin.rank_people([
+            found("eng", "Software Engineer at Affirm"),
+            found("rec", "Technical Recruiter @ Affirm"),
+            found("em", "Engineering Manager, Affirm"),
+            found("post", "Staff Engineer", "We're hiring at Affirm!"),     # headline need not name it
+            found("other", "Recruiter at Stripe"),
+            found("past", "Engineer at Stripe | ex-Affirm"),
+            found("substring", "Engineer at Affirmative"),
+            found("sales", "Account Executive at Affirm"),
+            found("chat", "Engineer at Affirm", "Great offsite"),
+            found("eng", "Software Engineer at Affirm"),
+        ], "Affirm")
+        self.assertEqual([p["name"] for p in ranked], ["post", "rec", "em", "eng", "chat"])
+        self.assertEqual((ranked[-1]["text"], ranked[-1]["post_url"]), ("", ""))
+
+
+class Scan(unittest.TestCase):
+    def setUp(self):
+        for t in ("outreach", "contact", "analysis", "jobs"):
+            db._run(f"DELETE FROM {t}")
+        self.uid = db.users_get("admin@x.com")["id"]
+        self.job = db.jobs_add("linkedin", "1", "Affirm", "Backend Engineer", "u", "d", "Bengaluru")[0]
+        self.pages, self.visited = {}, []
+        page = type("Page", (), {"evaluate": lambda s, js: self.pages.get(self.kind(), [])})()
+        browser = type("B", (), {"__enter__": lambda s: s, "__exit__": lambda s, *a: None, "page": page})
+        for name, fake in (("Browser", browser), ("_pause", lambda *a: None), ("_require_login", lambda: None),
+                           ("_goto", lambda p, url: self.visited.append(url))):
+            self.addCleanup(setattr, linkedin, name, getattr(linkedin, name))
+            setattr(linkedin, name, fake)
+
+    def kind(self):
+        url = self.visited[-1]
+        return "posts" if "/content/" in url else "recruiter" if "recruiter" in url else "engineer"
+
+    def names(self):
+        return sorted(r["name"] for r in db.outreach_list(self.uid, [self.job]))
+
+    def test_five_at_most_and_a_second_search_tops_up_without_duplicates(self):
+        self.pages = {"recruiter": [found(f"r{i}", "Recruiter at Affirm") for i in range(3)]}
+        self.assertEqual(linkedin.scan_people(self.uid, [self.job]), 3)
+        self.assertEqual(len(self.visited), 3)                              # still short: looked for engineers too
+        self.pages["engineer"] = [found(f"e{i}", "Engineer at Affirm") for i in range(9)]
+        self.assertEqual(linkedin.scan_people(self.uid, [self.job]), 2)
+        self.assertEqual(self.names(), ["e0", "e1", "r0", "r1", "r2"])
+        self.visited.clear()
+        self.assertEqual(linkedin.scan_people(self.uid, [self.job]), 0)     # full: no browsing at all
+        self.assertEqual(self.visited, [])
+
+    def test_stops_searching_once_full(self):
+        self.pages = {"posts": [found(f"p{i}", "x", "We're hiring at Affirm") for i in range(8)]}
+        self.assertEqual(linkedin.scan_people(self.uid, [self.job]), 5)
+        self.assertEqual(len(self.visited), 1)
+
+
 class Age(unittest.TestCase):
     def test_age_hours(self):
         self.assertEqual(linkedin.age_hours("2 hours ago"), 2)

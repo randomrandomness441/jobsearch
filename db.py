@@ -190,6 +190,22 @@ _LIST_COLS = ("j.id, j.source, j.company, j.title, j.url, j.location, j.posted_t
               "a.started_ts, a.finished_ts")
 
 
+# k is another listing of the same opening as j.
+_TWIN = ("LOWER(k.company) = LOWER(j.company) AND k.id != j.id AND LOWER(TRIM(k.title)) = LOWER(TRIM(j.title)) "
+         "AND (k.source = 'linkedin' OR j.source = 'linkedin' OR (LOWER(k.location) = LOWER(j.location) "
+         "AND k.description_raw = j.description_raw AND LENGTH(j.description_raw) > 200))")
+
+
+def jobs_twins(job_ids):
+    """{job_id: ids of the other listings of that opening}, for those that have any."""
+    ids, out = list(job_ids), {}
+    if ids:
+        for r in _all(f"SELECT j.id, k.id AS twin FROM jobs j JOIN jobs k ON {_TWIN} "
+                      f"WHERE j.id IN ({','.join('?' * len(ids))})", *ids):
+            out.setdefault(r["id"], set()).add(r["twin"])
+    return out
+
+
 def _job_filter(user_id, status=None, eng_only=True, level_tiers=None, min_score=None, q_text="",
                 company="", source="", since_ts=None, exclude_applied=True, dedup=False):
     """FROM/WHERE for the Postings list, joined to THIS user's analysis row.
@@ -235,16 +251,13 @@ def _job_filter(user_id, status=None, eng_only=True, level_tiers=None, min_score
         # or a board listing it twice with the same text). Show one: the board's copy over
         # LinkedIn's, then the one that already has documents, then the oldest.
         # LinkedIn words locations differently, so it matches on company+title.
-        twin = ("LOWER(k.company) = LOWER(j.company) AND k.id != j.id AND LOWER(TRIM(k.title)) = LOWER(TRIM(j.title)) "
-                "AND (k.source = 'linkedin' OR j.source = 'linkedin' OR (LOWER(k.location) = LOWER(j.location) "
-                "AND k.description_raw = j.description_raw AND LENGTH(j.description_raw) > 200))")
         where.append(f"NOT EXISTS (SELECT 1 FROM jobs k LEFT JOIN analysis b ON b.job_id = k.id AND b.user_id = ? "
-                     f"WHERE {twin} AND (k.source = 'linkedin', COALESCE(b.status, '') != 'done', k.id) "
+                     f"WHERE {_TWIN} AND (k.source = 'linkedin', COALESCE(b.status, '') != 'done', k.id) "
                      f"< (j.source = 'linkedin', COALESCE(a.status, '') != 'done', j.id))")
         params.append(user_id)
         if exclude_applied:     # applied to one copy means applied to the opening
             where.append(f"NOT EXISTS (SELECT 1 FROM jobs k JOIN application p ON p.job_id = k.id AND p.user_id = ? "
-                         f"WHERE {twin})")
+                         f"WHERE {_TWIN})")
             params.append(user_id)
     return "FROM jobs j LEFT JOIN analysis a ON a.job_id = j.id AND a.user_id = ? WHERE " + " AND ".join(where), params
 
@@ -304,6 +317,41 @@ def analysis_pending(limit=200):
         "ORDER BY manual DESC, j.first_seen_ts DESC LIMIT ?", MAX_ATTEMPTS, limit)
 
 
+def analysis_unscored(user_ids, skip=()):
+    """The newest pending, never-scored job of any of these users as
+    {user_id, job_id}, or None. skip: (user_id, job_id) pairs to pass over."""
+    if not user_ids:
+        return None
+    rows = _all(
+        "SELECT a.user_id, a.job_id FROM analysis a JOIN jobs j ON j.id = a.job_id JOIN users u ON u.id = a.user_id "
+        f"WHERE a.status = 'pending' AND a.score IS NULL AND a.user_id IN ({','.join('?' * len(user_ids))}) "
+        "AND TRIM(j.description_raw) != '' ORDER BY j.first_seen_ts DESC, j.id DESC, u.role LIMIT ?",
+        *user_ids, len(skip) + 1)
+    return next((r for r in rows if (r["user_id"], r["job_id"]) not in skip), None)
+
+
+def analysis_set_score(user_id, job_id, score, reason, provider, requirements):
+    """A score with no resume: the row stays pending. Writes nothing (returns
+    False) if the row was claimed, cleared or scored in the meantime."""
+    with tx() as con:
+        cur = con.execute("UPDATE analysis SET score = ?, reason = ?, provider = ? "
+                          "WHERE user_id = ? AND job_id = ? AND status = 'pending' AND score IS NULL",
+                          (score, reason, provider, user_id, job_id))
+        if cur.rowcount != 1:
+            return False
+        _put_requirements(con, user_id, job_id, requirements)
+    return True
+
+
+def _put_requirements(con, user_id, job_id, requirements):
+    con.execute("DELETE FROM analysis_requirement WHERE user_id = ? AND job_id = ?", (user_id, job_id))
+    con.executemany(
+        "INSERT INTO analysis_requirement (user_id, job_id, pos, requirement, importance, presence, depth, "
+        "evidence_point_id, weight, earned) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        [(user_id, job_id, i, r["requirement"], r["importance"], r["presence"], r["depth"],
+          r.get("evidence_point_id"), r["weight"], r["earned"]) for i, r in enumerate(requirements)])
+
+
 def analysis_claim(user_id, job_id):
     """pending|retry -> in_process, counting the attempt. One conditional
     UPDATE, so of any number of claimers exactly one gets True."""
@@ -338,13 +386,9 @@ def analysis_complete(user_id, job_id, score, reason, provider, resume_path, cov
     """in_process -> done together with every detail row, in one transaction.
     Raises (and writes nothing) if the row is no longer in_process."""
     with tx() as con:
-        for t in ("analysis_requirement", "analysis_gap", "analysis_project", "analysis_item"):
+        for t in ("analysis_gap", "analysis_project", "analysis_item"):
             con.execute(f"DELETE FROM {t} WHERE user_id = ? AND job_id = ?", (user_id, job_id))
-        con.executemany(
-            "INSERT INTO analysis_requirement (user_id, job_id, pos, requirement, importance, presence, depth, "
-            "evidence_point_id, weight, earned) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            [(user_id, job_id, i, r["requirement"], r["importance"], r["presence"], r["depth"],
-              r.get("evidence_point_id"), r["weight"], r["earned"]) for i, r in enumerate(requirements)])
+        _put_requirements(con, user_id, job_id, requirements)
         con.executemany("INSERT INTO analysis_gap (user_id, job_id, pos, gap, why, example) VALUES (?,?,?,?,?,?)",
                         [(user_id, job_id, i, g["gap"], g.get("why", ""), g.get("example", ""))
                          for i, g in enumerate(gaps)])

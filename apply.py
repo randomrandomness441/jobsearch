@@ -12,13 +12,15 @@ batch costs no tokens. Anything the script cannot answer from your profile or fr
 It drives a real, visible Chromium with its own profile (data/browser_profile), not
 your everyday Chrome, and never touches LinkedIn. A job is recorded as applied only
 after the page shows a confirmation, so a form you abandon stays in the queue.
-CAPTCHAs are not solved: such a tab is left open for you.
+CAPTCHAs are not solved: such a tab is left open for you, as is the page of any job
+that cannot be filled. The run ends once every tab is confirmed or closed.
 
 answers file (optional), first match wins, matched against the question text:
     [{"match": "authori[sz]ed to work", "answer": "Yes"},
      {"match": "notice period",          "answer": "30 days"}]
 """
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -117,6 +119,12 @@ COLLECT = """(rootSel) => {
 }"""
 
 
+# Enter in a combobox that ignores it would submit the form. Swallow that while we press it.
+HOLD_SUBMIT = """() => { window.__hold = e => { e.preventDefault(); e.stopImmediatePropagation(); };
+  addEventListener('click', window.__hold, true); addEventListener('submit', window.__hold, true); }"""
+RELEASE_SUBMIT = "() => { removeEventListener('click', window.__hold, true); removeEventListener('submit', window.__hold, true); }"
+
+
 def fill_page(page, values, answers, files, root=None):
     """Fill what we can. Returns {'filled': [...], 'missing': [questions left blank], 'captcha': bool}."""
     filled, missing, seen_radio = [], [], set()
@@ -162,7 +170,9 @@ def fill_page(page, values, answers, files, root=None):
             if f["combo"]:                          # React-select style: type, then take the first match
                 loc.click()
                 loc.fill(ans)
+                page.evaluate(HOLD_SUBMIT)
                 page.keyboard.press("Enter")
+                page.evaluate(RELEASE_SUBMIT)
             else:
                 loc.fill(ans)
             filled.append(label)
@@ -269,7 +279,7 @@ def open_and_fill(ctx, job, values, answers, files):
     return site, fill_page(site, values, answers, files), lambda: site.locator(SUBMIT).last.click(), "company_site"
 
 
-def run(user_id, limit=10, min_score=60, submit=False, dry_run=False, wait_minutes=30, job_ids=None):
+def run(user_id, limit=10, min_score=60, submit=False, dry_run=False, wait_minutes=480, job_ids=None):
     limit = min(limit, MAX_BATCH)
     if job_ids and len(job_ids) > MAX_BATCH:
         raise SystemExit(f"At most {MAX_BATCH} applications per batch.")
@@ -284,39 +294,73 @@ def run(user_id, limit=10, min_score=60, submit=False, dry_run=False, wait_minut
     if dry_run or not jobs:
         return
     from playwright.sync_api import sync_playwright
-    tabs = []                                            # (job, page, via)
+    tabs = []                                            # (job, pages, via, url that already looked confirmed)
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(os.path.join(db.DATA_DIR, "browser_profile"), headless=False,
                                                     viewport=None, args=["--start-maximized"])
         for j in jobs:
             files = {"resume": os.path.join(db.DATA_DIR, j["resume_path"]), "cover": os.path.join(db.DATA_DIR, j["cover_path"])}
+            before, press_submit, ready, via = ctx.pages, None, False, "company_site"
             try:
                 page, rep, press_submit, via = open_and_fill(ctx, j, values, answers, files)
+                ready = not rep["missing"] and not rep["captcha"] and press_submit is not None
+                note = ("CAPTCHA, solve it yourself" if rep["captcha"] else
+                        f"needs you: {'; '.join(rep['missing'])}" if rep["missing"] else "ready")
+                print(f"  {j['company']} - {j['title']}: filled {len(rep['filled'])}, {note}")
             except Exception as e:
-                print(f"  SKIP {j['company']} - {j['title']}: {type(e).__name__}: {str(e)[:100]}")
-                if "logged out" in str(e):
-                    break                                # every LinkedIn job would fail the same way
-                continue
-            ready = not rep["missing"] and not rep["captcha"] and press_submit is not None
-            note = ("CAPTCHA, solve it yourself" if rep["captcha"] else
-                    f"needs you: {'; '.join(rep['missing'])}" if rep["missing"] else "ready")
-            print(f"  {j['company']} - {j['title']}: filled {len(rep['filled'])}, {note}")
+                print(f"  BY HAND {j['company']} - {j['title']}: {type(e).__name__}: {str(e)[:100]}")
+                page = left_open(ctx, before, [p for t in tabs for p in t[1]], j)
+                if page is None:
+                    continue
+            # a job description can read like a confirmation; do not count the page we opened
+            stale = page.url if confirmed(page) else None
             if submit and ready:
                 press_submit()
-            tabs.append((j, page, via))
+            pages = []
+            follow(page, pages)
+            tabs.append((j, pages, via, stale))
             time.sleep(random.uniform(4, 10))            # a person does not open forms back to back
         deadline = time.time() + wait_minutes * 60
         print(f"\nReview the tabs{'' if submit else ' and press Submit in each'}. Waiting up to {wait_minutes} min for confirmations...")
-        done = set()
-        while tabs and time.time() < deadline and len(done) < len(tabs):
-            for j, page, via in tabs:
-                if j["id"] not in done and not page.is_closed() and confirmed(page):
+        done, closed = set(), set()
+        while time.time() < deadline and len(done) + len(closed) < len(tabs):
+            # Playwright hears of closed and new tabs only while it is being called
+            with contextlib.suppress(Exception):         # fails once the whole browser is closed
+                ctx.cookies()
+            for j, pages, via, stale in tabs:
+                if j["id"] in done or j["id"] in closed:
+                    continue
+                if any(not p.is_closed() and p.url != stale and confirmed(p) for p in pages):
                     db.application_mark_applied(user_id, j["id"], via)
                     done.add(j["id"])
                     print(f"  applied: {j['company']} - {j['title']}")
+                elif all(p.is_closed() for p in pages):
+                    closed.add(j["id"])
             time.sleep(3)
         ctx.close()
     print(f"\n{len(done)} of {len(tabs)} confirmed and recorded. The rest stay in the queue.")
+
+
+def follow(page, pages):
+    """Watch a job's tab and any tab opened from it (an Apply link on a company site)."""
+    pages.append(page)
+    page.on("popup", lambda popup: follow(popup, pages))
+
+
+def left_open(ctx, before, watched, job):
+    """The tab to leave for a job that could not be filled, or None if the browser is gone."""
+    new = [p for p in ctx.pages if p not in before and p not in watched and not p.is_closed()]
+    if new and new[-1].url.startswith(("http", "chrome-error")):
+        return new[-1]
+    try:
+        page = new[-1] if new else ctx.new_page()
+    except Exception:
+        return None
+    try:
+        page.goto(job["url"], wait_until="domcontentloaded", timeout=45000)
+    except Exception:
+        pass                                             # the empty tab still stands for the job
+    return page
 
 
 if __name__ == "__main__":
@@ -327,7 +371,7 @@ if __name__ == "__main__":
     ap.add_argument("--submit", action="store_true", help="press Submit when every required field is filled")
     ap.add_argument("--jobs", help="comma-separated job ids to apply to (max 10)")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--wait", type=int, default=30, help="minutes to wait for confirmations")
+    ap.add_argument("--wait", type=int, default=480, help="minutes to wait for confirmations")
     a = ap.parse_args()
     user = db.users_get(a.user) if a.user else next(u for u in db.users_all() if u["role"] == "admin")
     run(user["id"], a.limit, a.min_score, a.submit, a.dry_run, a.wait,

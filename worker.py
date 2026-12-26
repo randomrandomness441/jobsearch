@@ -7,7 +7,9 @@
                     to spare. When its in-memory queue is empty it asks the
                     database for pending/retry rows, claims them (-> in_process)
                     and queues them; then it pops, runs pipeline.process_one,
-                    and notifies.
+                    and notifies. With automatic generation off, an idle
+                    worker scores new jobs instead (no resume). It also starts
+                    the daily LinkedIn scan.
 
 Manual jobs (a posting someone added, or a Regenerate click) go straight into
 the same queue at priority 0, ahead of the poller's priority 1, but never
@@ -28,18 +30,27 @@ import traceback
 
 import db
 import fetch_ats
+import linkedin
 import links
 import notify_telegram
 import pipeline
+import tasks
 
 BATCH = 20                       # rows claimed per refill
 IDLE_SECONDS = 5                 # how long the worker waits on an empty queue before polling the DB again
 FETCH_EVERY_SECONDS = 15 * 60
 MANUAL, AUTO = 0, 1              # queue priorities; lower runs first
+SCORE_TRIES = 3                  # per job, then it is left unscored until a restart
+SCORE_BACKOFF = 60               # seconds after a failed score, doubling with each failure in a row
+SCORE_BACKOFF_MAX = 3600
+SCAN_EVERY_SECONDS = 24 * 3600
 
 _queue = queue.PriorityQueue()
 _seq = itertools.count()         # tie-breaker: first in, first out within a priority
 _current = None                  # (user_id, job_id) the worker is running right now
+_score_failures = {}             # (user_id, job_id) -> failed score-only calls
+_score_streak = 0                # failures in a row, over all jobs
+_score_not_before = 0.0
 _fetch_wanted = threading.Event()
 fetch_state = {"running": False, "started_ts": None, "finished_ts": None, "ok": None,
                "new": 0, "seen": 0, "errors": 0, "skipped_location": 0, "skipped_title": 0,
@@ -82,14 +93,65 @@ def _notify(user_id, job_id, status):
         notify_telegram.send_generation_failed(job, a["error_msg"], bot_token=cfg["bot_token"], chat_id=cfg["chat_id"])
 
 
+def score_idle():
+    """Score the newest unscored job of a ready user. True if the LLM was
+    tried, False if there is nothing to score or a failure is being waited out."""
+    global _score_streak, _score_not_before
+    if time.time() < _score_not_before:
+        return False
+    given_up = {k for k, n in _score_failures.items() if n >= SCORE_TRIES}
+    row = db.analysis_unscored([u["id"] for u in ready_users()], given_up)
+    if row is None:
+        return False
+    key = (row["user_id"], row["job_id"])
+    if pipeline.score_only(*key):
+        _score_failures.pop(key, None)
+        _score_streak = 0
+    else:
+        _score_failures[key] = _score_failures.get(key, 0) + 1
+        delay = min(SCORE_BACKOFF * 2 ** min(_score_streak, 10), SCORE_BACKOFF_MAX)
+        _score_streak += 1
+        _score_not_before = time.time() + delay
+        print(f"[worker] score failed user={key[0]} job={key[1]}, next score in {delay}s", flush=True)
+    return True
+
+
+def daily_scan():
+    """Start the LinkedIn recommended scan (last 24 hours) if none was started
+    in the last day. JOBSEARCH_AUTOSCAN=0 turns it off. True if it started."""
+    if os.environ.get("JOBSEARCH_AUTOSCAN", "1") == "0" or not linkedin.logged_in():
+        return False
+    stamp = os.path.join(db.DATA_DIR, "linkedin_scan_ts")
+    try:
+        with open(stamp) as f:
+            last = float(f.read())
+    except (FileNotFoundError, ValueError):
+        last = 0.0
+    if time.time() - last < SCAN_EVERY_SECONDS:
+        return False
+    admin = next(u for u in db.users_all() if u["role"] == "admin")
+    # the same argv /api/linkedin/scan-jobs builds for "recommended"
+    argv = ["linkedin.py", "jobs", "--user", admin["email"], "--keywords", ",".join(linkedin.DEFAULT_KEYWORDS),
+            "--location", linkedin.DEFAULT_LOCATION, "--limit", "100", "--hours", "24", "--recommended"]
+    if not tasks.start("linkedin-jobs", argv):        # another browser task is running: try again later
+        return False
+    with open(stamp, "w") as f:
+        f.write(str(time.time()))
+    print("[worker] started the daily LinkedIn scan", flush=True)
+    return True
+
+
 def run_once(wait=IDLE_SECONDS):
     """One worker iteration. If the queue is empty, refill it from the
-    database first. Returns True if a job was processed."""
+    database first; if it is still empty and automatic generation is off, score
+    one job instead. Returns True if a job was processed or scored."""
     global _current
     if _queue.empty():
         for row in db.analysis_pending(BATCH):
             if row["manual"] or autogen_on():
                 enqueue(row["user_id"], row["job_id"], bool(row["manual"]))
+    if _queue.empty() and not autogen_on() and score_idle():
+        return True
     try:
         _, _, user_id, job_id = _queue.get(timeout=wait)
     except queue.Empty:
@@ -116,6 +178,10 @@ def run_once(wait=IDLE_SECONDS):
 
 def _worker_loop():
     while True:
+        try:                             # only here, so run_once never starts a browser
+            daily_scan()
+        except Exception:
+            traceback.print_exc()
         try:
             run_once()
         except Exception:

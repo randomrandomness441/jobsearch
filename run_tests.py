@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import sys
 
-PY_TESTS = ["test_ats", "test_fetch", "test_db", "test_master", "test_worker", "test_apply", "test_linkedin", "test_server", "test_pipeline"]
+PY_TESTS = ["test_ats", "test_fetch", "test_db", "test_master", "test_worker", "test_apply", "test_linkedin", "test_server", "test_today", "test_pipeline"]
 
 
 def main():

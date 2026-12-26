@@ -28,6 +28,7 @@ import notify_telegram
 import linkedin
 import pipeline
 import tasks
+import today
 import worker
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -248,6 +249,10 @@ class Handler(BaseHTTPRequestHandler):
         if user is None:       # everything below is private data
             return self._json({"error": "Ask the admin to whitelist your account first."}, 403)
 
+        if p == "/api/today":
+            if user["role"] != "admin":
+                return self._json({"error": "admin only"}, 403)
+            return self._json(today.overview(uid))
         if p == "/api/applications/list":
             return self._json({"applications": db.application_all(uid)})
         if p == "/api/tasks/status":
@@ -315,6 +320,10 @@ class Handler(BaseHTTPRequestHandler):
     # -- POST
     def _post(self):
         p = urlparse(self.path).path
+        # Browsers send Origin on cross-site POSTs; without this any open website could press Submit.
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != self.headers.get("Host"):
+            return self._json({"error": "cross-site request refused"}, 403)
         if not self._email():
             return self._json({"error": "not logged in"}, 401)
         b = self._body()
@@ -327,6 +336,10 @@ class Handler(BaseHTTPRequestHandler):
             if user["role"] != "admin":
                 return self._json({"error": "admin only"}, 403)
             return self._admin(p, b)
+        if p.startswith("/api/today/"):
+            if user["role"] != "admin":
+                return self._json({"error": "admin only"}, 403)
+            return self._today_post(p[len("/api/today/"):], b, user)
         if p.startswith("/api/jobs/") or p.startswith("/api/applications/"):
             return self._jobs_post(p, b, uid)
         if p.startswith("/api/profile/"):
@@ -336,6 +349,14 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith("/api/apply/") or p.startswith("/api/linkedin/") or p.startswith("/api/outreach/"):
             return self._browser_post(p, b, uid, user)
         self.send_error(404)
+
+    def _today_post(self, action, b, user):
+        if action not in today.ACTIONS:
+            return self.send_error(404)
+        try:
+            return self._json(today.act(action, user, b))
+        except today.Error as e:
+            return self._json({"error": str(e)}, e.code)
 
     def _start_task(self, kind, argv):
         if not tasks.start(kind, argv):
